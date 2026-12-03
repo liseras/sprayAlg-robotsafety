@@ -450,7 +450,7 @@ namespace SprayTrajViewer
                 App.Log("GEN", null, $"忽略 --sprayside {v}：可喷侧恒为 −Z（朝相机侧）");
 
             // --lift +X|-X|up|down|custom：空移让开方向（抬枪绕行朝哪一侧离开工件）。
-            // 默认 +X（基座正面）。custom 时读 --liftxyz x y z（点云系三分量）。
+            // 默认基座 −X。custom 时读 --liftxyz x y z（点云系三分量）。
             if (o.TryGetValue("lift", out v))
             {
                 switch (v.ToUpperInvariant())
@@ -1579,7 +1579,7 @@ namespace SprayTrajViewer
                 gunClear       = ParseDouble(TxtGunClear.Text, 20),
                 edgeExtend     = ParseDouble(TxtEdgeExtend.Text, -1),
                 edgeExtendAcross = ParseDouble(TxtEdgeExtendAcross.Text, -1),
-                shellThick     = ParseDouble(TxtShellThick.Text, 0),
+                shellThick     = ParseDouble(TxtShellThick.Text, 4),
                 // 换面不关枪长度：短于它的换面直接连过去、枪不停（橙色过渡）；
                 // 更长的换面仍按老口径关枪抬枪（蓝色）。0 = 关闭，换面一律关枪。
                 crossFaceGunOnLen = ParseDouble(TxtCrossFaceGunOn.Text, 80),
@@ -1602,8 +1602,7 @@ namespace SprayTrajViewer
             //   · 沿内部 +Z：背板在工件前面横划 400~900mm（Z 向跨度就那么大）；
             //   · 沿重力 +Y（第二十六轮口径）：空移从工件顶上翻过去，单段空移 1.8 米、
             //     净位移 ΔY=336 / ΔZ=523，而工件只有 866×539×862。
-            // 第二十七轮（用户 2026-11-11 拍板）改成**基座 +X，机器人正面**：
-            //   这一侧没有夹具/背架、机器人一定探得到，先退到工件前方再平移过去，最短也最安全。
+            // 现场默认从工件沿基座 −X 退让。选项可显式覆盖该方向。
             var liftDir = BuildLiftVector();
             if (liftDir != null)
             {
@@ -1662,6 +1661,8 @@ namespace SprayTrajViewer
             }
 
             // 读取轨迹点
+            GridFaces.SelectedIndex = -1;
+            _facePreviewStandoff = p.standoff;
             var traj = new List<SprayTrajPoint>();
             for (int i = 0; i < res.count; i++)
             {
@@ -1701,10 +1702,15 @@ namespace SprayTrajViewer
             RenderPlane();
             FillFaceTable();
 
+            var rowReplan = res.actual_row_spacing > 0 &&
+                            res.actual_row_spacing < p.scanRowSpacing - 0.01
+                ? $"  盒面重规划行距：{res.actual_row_spacing:F1} mm（设定 {p.scanRowSpacing:F1} mm）\n"
+                : "";
             TxtResult.Text =
                 $"✓ 生成成功\n" +
                 $"  分割面数：{Math.Max(res.plane_count, 1)}\n" +
                 $"  行数：{res.rows}\n" +
+                rowReplan +
                 $"  轨迹点：{res.count}\n" +
                 $"  平面残差 RMS：{res.plane_rms:F3} mm\n" +
                 $"  主面法向：({res.normal_x:F3}, {res.normal_y:F3}, {res.normal_z:F3})\n" +
@@ -1890,6 +1896,85 @@ namespace SprayTrajViewer
             public string Note { get; set; } = "";
         }
 
+        bool IsFacePreviewActive => GridFaces?.SelectedItem is FaceRow;
+
+        void BtnShowAllFaces_Click(object sender, RoutedEventArgs e) => GridFaces.SelectedIndex = -1;
+
+        void GridFaces_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+        {
+            RenderFacePreview();
+            ApplyTrajVisibility();
+            ApplyRiskVisibility();
+            ApplyFixedVisibility();
+        }
+
+        // 原始轨迹没有面编号。用枪轴和喷距找落点，再按重建面的法向、距离和范围归属。
+        // 不把换面段归给任何一个面，也不跨越原轨迹的关枪断点。
+        int FindPreviewFace(SprayTrajPoint a, SprayTrajPoint b)
+        {
+            var axis = new Vector3D(a.i+b.i, a.j+b.j, a.k+b.k);
+            if(axis.LengthSquared < 1e-12) return -1;
+            axis.Normalize();
+            var target = new Point3D((a.x+b.x)*0.5, (a.y+b.y)*0.5, (a.z+b.z)*0.5)
+                         + axis*_facePreviewStandoff;
+            int best = -1;
+            double bestScore = double.PositiveInfinity;
+            for(int f=0; f<_planes.Count; ++f)
+            {
+                var p = _planes[f];
+                var normal = new Vector3D(p.nx, p.ny, p.nz);
+                var delta = target-new Point3D(p.cx, p.cy, p.cz);
+                double align = -Vector3D.DotProduct(axis, normal);
+                double normalError = Math.Abs(Vector3D.DotProduct(delta, normal));
+                double u = Vector3D.DotProduct(delta, new Vector3D(p.ux, p.uy, p.uz));
+                double v = Vector3D.DotProduct(delta, new Vector3D(p.vx, p.vy, p.vz));
+                double outsideU = Math.Max(0, Math.Max(p.minU-u, u-p.maxU));
+                double outsideV = Math.Max(0, Math.Max(p.minV-v, v-p.maxV));
+                double score = normalError + Math.Sqrt(outsideU*outsideU + outsideV*outsideV)
+                             + 25*(1-Math.Min(1,Math.Abs(align))) + (align < 0 ? 0.25 : 0);
+                if(score < bestScore){ bestScore = score; best = f; }
+            }
+            return best;
+        }
+
+        void RenderFacePreview()
+        {
+            if(Viewport == null || GridFaces == null || TxtFacePreview == null || BtnShowAllFaces == null) return;
+            if(_facePreview != null)
+            {
+                Viewport.Children.Remove(_facePreview);
+                _facePreview = null;
+            }
+            BtnShowAllFaces.IsEnabled = IsFacePreviewActive;
+            TxtFacePreview.Text = "选面查看轨迹";
+            if(GridFaces.SelectedItem is not FaceRow face) return;
+
+            var points = new Point3DCollection();
+            for(int i=1; i<_lastTraj.Count; ++i)
+            {
+                var a = _lastTraj[i-1];
+                var b = _lastTraj[i];
+                if(a.spray == 0 || b.spray == 0 || a.kind != 0 || b.kind != 0) continue;
+                var step = new Vector3D(b.x-a.x, b.y-a.y, b.z-a.z);
+                if(step.LengthSquared < 1e-12 || step.LengthSquared > 225) continue;
+                if(FindPreviewFace(a,b) != face.Face) continue;
+                var from = DispP(a.x,a.y,a.z);
+                var to = DispP(b.x,b.y,b.z);
+                points.Add(new Point3D(from.x,from.y,from.z));
+                points.Add(new Point3D(to.x,to.y,to.z));
+            }
+
+            int count = points.Count/2;
+            TxtFacePreview.Text = count > 0 ? $"面 {face.Face} · 规划喷涂轨迹"
+                                            : $"面 {face.Face} · 无规划喷涂段";
+            if(count > 0)
+            {
+                _facePreview = new LinesVisual3D { Points = points, Color = Colors.Gold, Thickness = 4 };
+                Viewport.Children.Add(_facePreview);
+            }
+            App.Log("FACE/PREVIEW", null, $"face={face.Face} segments={count}");
+        }
+
         void FillFaceTable()
         {
             var rows = new List<FaceRow>();
@@ -1955,9 +2040,7 @@ namespace SprayTrajViewer
             {
                 // 一面都没补：这份点云的每个面只有一层点，没有壁厚，也就没有"外壁"这种面。
                 // 直接说清楚，比"内壁 5 / 外壁 0"更容易看懂。
-                stat = $"面级法向清单：窗口内 {rows.Count} 面 —— 全部是单层壳" +
-                       $"（每个面只有一层点、没有壁厚，点云里不含第二层；" +
-                       $"要按板的两面出轨迹，把「薄板双面壁厚」填上板厚）；" +
+                stat = $"面级法向清单：窗口内 {rows.Count} 面 —— 全部为单层实测面；" +
                        $"分割共 {_planes.Count} 面";
             }
             else
@@ -2292,7 +2375,7 @@ namespace SprayTrajViewer
         /// <summary>当前「空移让开方向」选的是哪一种口径（给日志/提示用）。</summary>
         string LiftDirName() => CmbLiftDir.SelectedIndex switch
         {
-            0 => "基座 +X（机器人正面）",
+            0 => "基座 +X",
             1 => "基座 −X",
             2 => "重力向上",
             3 => "重力向下",
@@ -2460,6 +2543,7 @@ namespace SprayTrajViewer
             // 换了坐标系后旧轨迹通常已被作废（_lastTraj 为空），那就不用画；
             // 如果还在（比如只是改了 faceX 又没触发作废），照样按新系重画。
             if (_lastTraj.Count > 1) RenderTrajectory(_lastTraj);
+            RenderFacePreview();
 
             // ---------- 步骤 4：修正轨迹 + 风险点 ----------
             if (_safetyPts.Length > 0)
@@ -3057,6 +3141,8 @@ namespace SprayTrajViewer
         private double _exportPointSpacingMm = PlanningPointSpacingMm;
         private double _safetyExportClearanceMm = 2.0;
         private List<SprayTrajPoint> _lastTraj = new();
+        private LinesVisual3D? _facePreview;
+        private double _facePreviewStandoff;
         private RobotSafetyPoint[] _safetyPts = Array.Empty<RobotSafetyPoint>();
         private RobotSafetyModel _evaluatedModel = RobotSafetyModel.Vs087;
         private double _evaluatedGunRoll;
@@ -3173,19 +3259,7 @@ namespace SprayTrajViewer
         }
 
         /// <summary>
-        /// 界面「空移让开方向」→ 点云系里的向量（不必归一化），填给 <c>SprayTrajParams.liftDir</c>。
-        ///
-        /// 口径（2026-11-11 用户拍板）：**默认基座 +X，机器人正面**。
-        /// 空移段（枪关）抬枪绕行时，先沿这个方向退到"安全面"、在安全面上平移、再降回
-        /// 下一面枪位 —— 整条避障路径都按这根轴算。选错轴的代价实测过：
-        ///   · 沿内部 +Z（最早口径）：背板在工件前面横划 400~900mm；
-        ///   · 沿重力 +Y（第二十六轮口径）：空移从工件顶上翻过去，单段走 1.8 米，
-        ///     净位移 ΔY=336 / ΔZ=523，而工件只有 866×539×862。
-        /// 基座 +X 是"机器人伸臂的方向"，这一侧没有夹具/背架、机器人一定探得到，
-        /// 沿它退让最短也最不容易撞。
-        ///
-        /// 换算方式：基座 +X 在**点云系**里的表示，就是 T_base_in_cloud 旋转部分的第 1 列。
-        /// 没拿基座位姿（自动假设）时无从换算，按点云 +X 处理并在日志里说明。
+        /// 将界面指定的空移退让方向换算到点云系。
         /// </summary>
         double[]? BuildLiftVector()
         {
@@ -3933,8 +4007,8 @@ namespace SprayTrajViewer
 
         void ApplyRiskVisibility()
         {
-            if (Viewport == null) return;
-            bool show = ChkShowRisk.IsChecked.GetValueOrDefault(true);
+            if (Viewport == null || ChkShowRisk == null) return;
+            bool show = !IsFacePreviewActive && ChkShowRisk.IsChecked.GetValueOrDefault(true);
             foreach (var v in _riskVisuals)
             {
                 bool inTree = Viewport.Children.Contains(v);
@@ -3946,7 +4020,7 @@ namespace SprayTrajViewer
         void ApplyFixedVisibility()
         {
             if (Viewport == null) return;
-            bool show = ChkShowFixed == null || ChkShowFixed.IsChecked.GetValueOrDefault(true);
+            bool show = !IsFacePreviewActive && (ChkShowFixed == null || ChkShowFixed.IsChecked.GetValueOrDefault(true));
             // 修正层的空移段受两道开关管：修正轨迹总开关 + 「显示空移段」。
             // 关掉空移后修正层也只留喷涂段，跟原轨迹层口径一致，避免"关了还在"。
             bool showMove = show && (ChkShowMove == null || ChkShowMove.IsChecked.GetValueOrDefault(true));
@@ -4852,7 +4926,7 @@ namespace SprayTrajViewer
             // 那时 x:Name 字段还没连上、Viewport 也还没创建（它在本文件靠后的位置）。
             // 少了这道判断，启动直接 NullReferenceException（TargetInvocationException 包着，看不出真因）。
             if (Viewport == null || ChkShowTraj == null || ChkShowMove == null) return;
-            bool show = ChkShowTraj.IsChecked.GetValueOrDefault(true);
+            bool show = !IsFacePreviewActive && ChkShowTraj.IsChecked.GetValueOrDefault(true);
             // 空移段可以单独关掉：只想看"真正喷涂的那几行"时，蓝线会挡视线
             bool showMove = show && ChkShowMove.IsChecked.GetValueOrDefault(true);
             foreach (var t in _trajVisuals)

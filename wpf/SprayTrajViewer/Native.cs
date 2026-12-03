@@ -111,6 +111,7 @@ namespace SprayTrajViewer
         public int removed_points;
         public int inlier_points;
         public int plane_count;
+        public float actual_row_spacing;
         [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)]
         public SprayTrajPlane[] planes;
         public IntPtr error;    // const char*

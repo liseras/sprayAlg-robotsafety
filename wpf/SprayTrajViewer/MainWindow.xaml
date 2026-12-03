@@ -129,8 +129,8 @@
                                 </DockPanel>
                                 <DockPanel Margin="0,4">
                                     <TextBlock Text="薄板双面壁厚 (mm)" Width="150" VerticalAlignment="Center"
-                                               ToolTip="薄壁件扫描通常只有一层点（激光只打到可及的那一面）。填上板厚后，对&quot;射线两侧都够伸枪&quot;的面会沿壁厚补出另一面，内外各生成一套轨迹。0=关闭。实心件（只有一侧能伸枪）不会补，避免对着材料喷"/>
-                                    <TextBox x:Name="TxtShellThick" Text="0" Padding="4"/>
+                                               ToolTip="单层薄板按板厚推断另一面。默认 4 mm，填 0 或留空也按 4 mm。已扫到的两层使用实测几何。"/>
+                                    <TextBox x:Name="TxtShellThick" Text="4" Padding="4"/>
                                 </DockPanel>
                                 <DockPanel Margin="0,4">
                                     <TextBlock Text="移动速度 (mm/s)" Width="150" VerticalAlignment="Center"/>
@@ -283,11 +283,11 @@
 
                                 <DockPanel Margin="0,14,0,0">
                                     <TextBlock Text="空移让开方向" Width="150" VerticalAlignment="Center"
-                                               ToolTip="空移段（枪关）抬枪绕行时，朝哪一侧离开工件：先沿它退到安全面，再在安全面上平移，最后降回下一面枪位。&#x0a;默认「基座 +X（机器人正面）」—— 这一侧没有夹具/背架，机器人一定探得到，沿它退让物理上最短。&#x0a;重力向上（+Y）只在工件朝上平放时才对；立式悬挂工件沿 +Y 让开会从顶上翻过去，一次过渡绕出一两米。"/>
-                                    <ComboBox x:Name="CmbLiftDir" Padding="4" SelectedIndex="0"
+                                               ToolTip="空移段（枪关）先退到安全面，在安全面上绕行，再进入下一面的枪位。默认沿机器人基座 −X 退让。"/>
+                                    <ComboBox x:Name="CmbLiftDir" Padding="4" SelectedIndex="1"
                                               SelectionChanged="CmbLiftDir_Changed">
-                                        <ComboBoxItem Content="基座 +X（机器人正面，推荐）"/>
-                                        <ComboBoxItem Content="基座 −X（枪往回撤）"/>
+                                        <ComboBoxItem Content="基座 +X"/>
+                                        <ComboBoxItem Content="基座 −X（默认）"/>
                                         <ComboBoxItem Content="重力向上（工件正装/平放）"/>
                                         <ComboBoxItem Content="重力向下"/>
                                         <ComboBoxItem Content="自定义三分量"/>
@@ -582,10 +582,17 @@
 
                 <Border Background="#E6FFFFFF" BorderBrush="#33000000" BorderThickness="1,1,1,0"
                         Padding="8,4" CornerRadius="4,4,0,0">
-                    <TextBlock x:Name="TxtFaceStat" FontSize="11" Foreground="#4B5563"
-                               Text="面级法向清单：运行后显示与 +Z 夹角 ≤130° 的全部面（含内壁、外壁）"/>
+                    <DockPanel LastChildFill="True">
+                        <Button x:Name="BtnShowAllFaces" DockPanel.Dock="Right" Content="显示全部轨迹"
+                                Click="BtnShowAllFaces_Click" IsEnabled="False" Padding="8,1" Margin="8,0,0,0"/>
+                        <TextBlock x:Name="TxtFacePreview" DockPanel.Dock="Right" FontSize="11"
+                                   VerticalAlignment="Center" Foreground="#4B5563" Text="选面查看轨迹"/>
+                        <TextBlock x:Name="TxtFaceStat" FontSize="11" Foreground="#4B5563" VerticalAlignment="Center"
+                                   Text="面级法向清单：运行后显示与 +Z 夹角 ≤130° 的全部面（含内壁、外壁）"/>
+                    </DockPanel>
                 </Border>
                 <DataGrid x:Name="GridFaces" Height="182"
+                          SelectionMode="Single" SelectionUnit="FullRow" SelectionChanged="GridFaces_SelectionChanged"
                           HorizontalAlignment="Stretch"
                           AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False"
                           HeadersVisibility="Column" RowHeight="22" FontSize="12"

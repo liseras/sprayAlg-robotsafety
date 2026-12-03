@@ -51,13 +51,8 @@ typedef struct SprayTrajParams {
     // 原实现按固定网格从边界内 0.25×行距 起步，末行会被网格截断、最多少掉近一整个行距
     // （实测薄壁盒内壁顶部末行停在 281，真实边沿 300，漏 19mm）。
     double edgeExtendAcross;
-    // 薄壳双面壁厚 mm：一层点代表一张板时，板的两面都要喷；此值 >0 才启用。
-    // 上面所有内外壁判据都要求"点云里有两片点"，但薄壁件（1~4mm）激光通常只打到
-    // 可及的那一面，只有一层点。这时"内外"不是两片点，而是**同一张板的两个朝向**：
-    //   · 射线两侧自由距离都够伸枪 → 板的两面都是空的、都能喷，按此壁厚沿法向
-    //     偏移复制一个反向面（sideSrc=5，界面标"薄壳双面"）；
-    //   · 只有一侧能伸枪 → 实心件的外表面，另一面在材料里，不复制。
-    // 0（默认）= 不启用，行为与之前完全一致。
+    // 薄壳双面壁厚 mm：单层薄板按此厚度推断反向面（sideSrc=5）。
+    // 默认 4mm。未填或传 0 仍使用 4mm；正数覆盖默认值。
     double shellThick;
     // ---- 空移让开方向（**点云坐标系**里的方向，不必归一化）----
     //
@@ -238,6 +233,7 @@ typedef struct SprayTrajResult {
     int             removed_points; // 去噪剔除点数
     int             inlier_points;  // 平面内点数量（重建平面覆盖的点）
     int             plane_count;    // 分割出的平面数
+    float           actual_row_spacing; // 实际布行参数 mm（占用 planes 前原有对齐槽）
     SprayTrajPlane  planes[SPRAYTRAJ_PLANE_SLOTS];  // 各分割平面 / 拆层后的面
     const char*     error;          // UTF-8 失败原因（成功为 NULL）
 } SprayTrajResult;
