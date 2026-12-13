@@ -538,6 +538,11 @@ bool fit_plane(const std::vector<Vec3>& P, double tol, Plane& pl, std::vector<in
     // 就是"按迭代顺序第一个达到全局最大内点数的假设"。这里并行算完所有假设的
     // 内点数后，同样按迭代顺序取第一个严格更优者 —— 结果完全相同。
     // RNG 抽样顺序也保持一致（无效样本仍照常消耗随机数），故抽样点集也相同。
+    //
+    // 注：曾试过"失败后补到 2000 次重抽"，实测把 g_norim / g_rim / chair_visitor /
+    // 开口盒子(denso) 四件的轨迹全部改了（chair_visitor 7999→379 点）：这些件本来就
+    // 靠"整体兜底 + 下游多平面校验"出轨迹，主面一立起来反而绕过那条路径。已回退，
+    // 稀疏点云的多面结构改由 split_planes 的兜底分支处理（见那里的 RMS 守卫）。
     struct Hyp { Vec3 n; double d; };
     std::vector<Hyp> hyps;
     hyps.reserve(iters);
@@ -1504,12 +1509,34 @@ static bool build_plane_mesh(const std::vector<Vec2>& uv, double reconGap, doubl
                     count_occ_components(occ,nU,nV), rr, cs);
         // 开运算（先腐蚀后膨胀）：去掉"细尾巴"——相邻面在折棱处混入的
         // 一两条扫描线会拖出细长条，不做开运算会让轮廓长出一根刺。
-        {
-            std::vector<unsigned char> inv2(occ.size(),0);
-            for(size_t k=0;k<occ.size();++k) inv2[k]=occ[k]?0:1;
-            dilate(inv2, rr);
-            for(size_t k=0;k<occ.size();++k) occ[k]= inv2[k]?0:1;   // 腐蚀
-            dilate(occ, rr);                                        // 膨胀回来
+        const auto closed = occ;
+        auto open = [&](int radius){
+            for(size_t k=0;k<occ.size();++k) inv[k]=closed[k]?0:1;
+            dilate(inv, radius);
+            for(size_t k=0;k<occ.size();++k) occ[k]=inv[k]?0:1;
+            dilate(occ, radius);
+        };
+        auto supported = [&](const std::vector<unsigned char>& cells){
+            size_t count = 0;
+            for(const auto& q : uv){
+                const int iu = (int)((q.x-umin)/cs)+1, iv = (int)((q.y-vmin)/cs)+1;
+                count += cells[(size_t)iv*nU+iu] != 0;
+            }
+            return count;
+        };
+        open(rr);
+        const size_t openedCount = supported(occ);
+        if(openedCount < 0.30*uv.size()){
+            // 开运算削掉大部分实测点时逐级缩核，保留闭运算已有的断口。
+            const size_t closedCount = supported(closed);
+            if(closedCount >= 0.60*uv.size()){
+                int radius = rr;
+                while(radius>1 && supported(occ)<0.60*closedCount) open(--radius);
+                if(supported(occ)<0.60*closedCount){ occ=closed; radius=0; }
+                if(radius != rr)
+                    fprintf(stderr, "[mesh] 开运算缩核 %d → %d: 实测支持 %zu → %zu / %zu\n",
+                            rr, radius, openedCount, supported(occ), uv.size());
+            }
         }
         if(const char* d=std::getenv("SPRAYTRAJ_DUMP")) if(d[0]=='1')
             fprintf(stderr, "[mesh] 开运算后连通块=%d\n", count_occ_components(occ,nU,nV));
@@ -2197,6 +2224,11 @@ static void measure_gun_free(const std::vector<Vec3>& P, const KdTree& tree,
     }
     auto med = [](std::vector<double>& v){
         if(v.empty()) return -1.0;
+        // 注意：-1（量程内无命中）在这里按原值参与排序，不能换成大值。
+        // 试过换成 1e9（与 verify_gun_side 同口径），结果"一侧完全自由"的面全部放行：
+        // 全量 312 条里 30 条轨迹 md5 变化、深盒/椅面等原本拒喷的面开始出轨迹（会撞件）。
+        // 闭合回转体（管/棒）这种"一半样本自由"的特殊情况，改在枪位门用
+        // looks_like_cylinder 单独豁免，不动全体面的口径。
         std::nth_element(v.begin(), v.begin()+v.size()/2, v.end());
         return v[v.size()/2];
     };
@@ -2324,13 +2356,84 @@ std::vector<PlaneSeg> split_planes(const std::vector<Vec3>& P, const CloudNormal
     bool ransacOk;
     { ProfStage ps("2c.RANSAC主平面"); ransacOk = fit_plane(P, fitTol, mainPl, mainInl); }
     if(!ransacOk){
-        // 拟合失败：退化为整体一个面
+        // 主面拟合失败时的兜底。**不能无条件"整体一个面"**，也不能无条件改走区域生长：
+        //
+        //  · g_norim / g_rim / chair_visitor / 开口盒子(denso) 这批件本来就走这条兜底，
+        //    由下游"多平面校验"把整件重新剥离成多个平面，能出 15326 / 7999 点轨迹。
+        //    在这里改成区域生长，它们会绕过那条路径，实测 chair_visitor 7999→379 点。
+        //  · 开口盒子 _new（6,106 点）相反：整体一面 RMS=131.5mm（整个盒子被当一面），
+        //    平面性门直接拒，多平面校验也剥不开，整件 0 轨迹。
+        //
+        // 所以按"整体一面还能不能当平面用"分叉：RMS ≤ 平面性门限时保持原兜底（不动既有
+        // 行为）；只有 RMS 超门限才改走法向区域生长，至少拿到真实的面。
         std::vector<int> all(P.size()); std::iota(all.begin(),all.end(),0);
-        Vec3 nf, cf;
-        if(ls_plane(P, all, nf, cf)){
-            if(nf.z<0){ nf=nf*(-1.0); }
-            PlaneSeg seg; seg.pl={nf, -dot(nf,cf), cf}; seg.inl=all;
+        Vec3 nf0, cf0;
+        double rmsAll = 1e18;
+        if(ls_plane(P, all, nf0, cf0)){
+            double s2 = 0.0;
+            const double d0 = -dot(nf0, cf0);
+            for(const Vec3& p : P){ const double h = dot(p,nf0)+d0; s2 += h*h; }
+            rmsAll = std::sqrt(s2/std::max<size_t>(1,P.size()));
+        }
+        const double rmsCap = std::max(3.0, 0.12*standoff);
+        if(rmsAll <= rmsCap){
+            // 整体一面仍是个可用平面：保持原兜底（这条路径的下游是多平面校验）
+            if(ls_plane(P, all, nf0, cf0)){
+                if(nf0.z<0){ nf0=nf0*(-1.0); }
+                PlaneSeg seg; seg.pl={nf0, -dot(nf0,cf0), cf0}; seg.inl=all;
+                out.push_back(std::move(seg));
+            }
+            return out;
+        }
+        fprintf(stderr, "[split] 主面拟合失败且整体一面 RMS=%.1fmm > %.1fmm（整件被当一面）"
+                        "→ 改走法向区域生长\n", rmsAll, rmsCap);
+        // 不依赖主面的法向区域生长：每块各自 LS 拟合，至少能拿到真实的面。
+        const std::vector<Vec3>& nor0 = cn.nor;
+        const std::vector<int>&  knn0 = cn.knn;
+        const int K0 = CloudNormals::K;
+        const double cosG0 = std::cos(5.0*3.141592653589793/180.0);
+        std::vector<int> rid(P.size(), -1);
+        std::vector<std::vector<int>> blocks;
+        std::vector<int> st;
+        for(size_t s=0; s<P.size(); ++s){
+            if(rid[s] >= 0) continue;
+            const Vec3 sn = nor0[s];
+            const int id = (int)blocks.size();
+            blocks.push_back({});
+            std::vector<int>& blk = blocks.back();
+            rid[s] = id; blk.push_back((int)s);
+            st.clear(); st.push_back((int)s);
+            while(!st.empty()){
+                const int i = st.back(); st.pop_back();
+                const int* row = &knn0[(size_t)i*(size_t)K0];
+                for(int t=0;t<K0;++t){
+                    const int j = row[t];
+                    if(j < 0 || (size_t)j >= P.size() || rid[(size_t)j] >= 0) continue;
+                    if(std::fabs(dot(nor0[(size_t)j], sn)) < cosG0) continue;
+                    rid[(size_t)j] = id; blk.push_back(j);
+                    st.push_back(j);
+                }
+            }
+        }
+        const int minBlk = std::max(3, minPts);
+        for(auto& blk : blocks){
+            if((int)blk.size() < minBlk) continue;
+            Vec3 nf, cf;
+            if(!ls_plane(P, blk, nf, cf)) continue;
+            if(nf.z < 0){ nf = nf*(-1.0); }
+            PlaneSeg seg; seg.pl = {nf, -dot(nf, cf), cf}; seg.inl = blk;
             out.push_back(std::move(seg));
+        }
+        fprintf(stderr, "[split] 法向区域生长兜底: %zu 块, 入列 %zu 面",
+                blocks.size(), out.size());
+        if(!out.empty()) fprintf(stderr, "（最大 %zu 点）", out.front().inl.size());
+        fprintf(stderr, "\n");
+        if(out.empty()){
+            if(ls_plane(P, all, nf0, cf0)){
+                if(nf0.z<0){ nf0=nf0*(-1.0); }
+                PlaneSeg seg; seg.pl={nf0, -dot(nf0,cf0), cf0}; seg.inl=all;
+                out.push_back(std::move(seg));
+            }
         }
         return out;
     }
@@ -3318,7 +3421,57 @@ struct SurfPatch {
     std::vector<Vec3>   mNm;            // 格中位法向（已定向朝外）
     std::vector<unsigned char> mOcc;    // 1=该格有实测点（插值才可信）
     bool   modelOk=false;
+    // ---- 圆柱面的展开参数域 ----
+    // 圆柱是**可展曲面**：用"轴向 u + 周向弧长 v"当参数域，行距就是曲面上的真实距离。
+    // 若仍按平均平面投影，弧长会被弦长压扁（φ50 上半周弧长 78.5mm、投影只剩 49.6mm），
+    // 12mm 行距排出的行数偏少、端部行落在陡壁外，覆盖率掉到一半。
+    bool   cyl=false;
+    Vec3   cylAx{1,0,0};                // 轴向（单位）
+    Vec3   cylR0{1,0,0}, cylR1{0,1,0};  // 周向正交基（垂直于 cylAx，cylR0 = 参考径向）
+    double cylR=0.0;                    // 半径（用于把角度换成弧长）
+    double cylWin=90.0;                 // 可喷侧半角（°）：只喷抱得住的正面
+    double cylHalfLen=0.0;              // 轴向半长（|u| 上限）：行到端面就停，不许爬端面圆角
+
+    // 圆柱上"这一点算不算可喷正面"：剔除内层（半径小一档）与超出窗口的侧/下半。
+    bool cylinder_pickable(const Vec3& p) const
+    {
+        if(!cyl) return true;
+        const Vec3 w = p - c0;
+        const Vec3 wp = w - cylAx*dot(w, cylAx);
+        const double rl = len(wp);
+        if(rl < cylR - std::max(1.0, 0.08*cylR)) return false;   // 内壁
+        // 上界同样要有：合并进来的支撑/挂具/背景点半径远大于本柱面（实测有 r≈80mm 的点），
+        // 它们会把参数域弧长算成整圈、行被带歪。
+        if(rl > cylR + std::max(1.0, 0.08*cylR)) return false;
+        if(rl < 1e-6) return false;
+        const Vec3 r = wp*(1.0/rl);
+        return r.z >= std::cos(cylWin*3.141592653589793/180.0);
+    }
 };
+
+// 曲面上一点在参数域里的 (u,v)。默认平均平面投影；圆柱走展开坐标。
+static inline void surf_uv_of(const SurfPatch& sp, const Vec3& p, double& u, double& v)
+{
+    if(!sp.cyl){
+        const Vec3 d = p - sp.c0;
+        u = dot(d, sp.eL); v = dot(d, sp.eS);
+        return;
+    }
+    // 以圆柱轴为基准：u = 轴向坐标（相对 c0），v = 周向弧长（相对 cylR0 所在母线）
+    const Vec3 d = p - sp.c0;
+    u = dot(d, sp.cylAx);
+    const Vec3 w = d - sp.cylAx*dot(d, sp.cylAx);
+    v = std::atan2(dot(w, sp.cylR1), dot(w, sp.cylR0)) * sp.cylR;
+}
+
+// 参数域 (u,v,h) -> 世界坐标（上式的逆）。圆柱按柱面还原，避免显示网格被拉平。
+static inline Vec3 surf_xyz_of(const SurfPatch& sp, double u, double v, double h)
+{
+    if(!sp.cyl) return sp.c0 + sp.eL*u + sp.eS*v + sp.n0*h;
+    const double th = v/sp.cylR;
+    const Vec3 radial = sp.cylR0*std::cos(th) + sp.cylR1*std::sin(th);
+    return sp.c0 + sp.cylAx*u + radial*(sp.cylR + h);
+}
 
 // 把 q 投到曲面块上：返回曲面点 pos 与局部法向 nrm。
 // 失败表示 q 已经不在工件上（邻域点太少 / 离点云太远 / 邻域不共面）。
@@ -3509,6 +3662,9 @@ static void surf_march(const SurfPatch& sp, Vec3 start, Vec3 eIdx, Vec3 t0, doub
         // 方向场给新切向，符号延续当前走向
         Vec3 uu = upOf(qn);
         if(len(uu) < 0.2) break;                                  // 平面区：等高线无定义，行到此为止
+        // 圆柱面：轴向走到端面就停。端面圆角会把行尾拐向周向（实测行首尾各多出
+        // 35mm 的斜尾、X 冲到 -287），行端不齐 → 行间连接斜着插值，画出来不规整。
+        if(sp.cyl && std::fabs(dot(qp - sp.c0, sp.cylAx)) > sp.cylHalfLen - 0.5) break;
         Vec3 tn = cross(qn, uu);
         if(len(tn) < 0.2) break;                                  // 法向与横向轴近平行，行在此退化
         tn = norm(tn);
@@ -3660,8 +3816,8 @@ static bool build_surf_model(SurfPatch& sp, double cellHint)
     std::vector<Vec2> uv(m);
     double minU=1e18,maxU=-1e18,minV=1e18,maxV=-1e18;
     for(int i=0;i<m;++i){
-        Vec3 d = sp.P[i]-sp.c0;
-        uv[i] = Vec2{ dot(d, sp.eL), dot(d, sp.eS) };
+        double du,dv; surf_uv_of(sp, sp.P[i], du, dv);
+        uv[i] = Vec2{du,dv};
         minU=std::min(minU,uv[i].x); maxU=std::max(maxU,uv[i].x);
         minV=std::min(minV,uv[i].y); maxV=std::max(maxV,uv[i].y);
     }
@@ -3684,6 +3840,15 @@ static bool build_surf_model(SurfPatch& sp, double cellHint)
         bk[(size_t)iu*nv+iv2].push_back(i);
     }
 
+    // 高度取法：圆柱面上高度 = 径向余量（不然侧面沿 +Z 的高度会把网格压扁成楔形）
+    auto hOf = [&](const Vec3& p)->double{
+        const Vec3 d = p - sp.c0;
+        if(sp.cyl){
+            const Vec3 w = d - sp.cylAx*dot(d, sp.cylAx);
+            return len(w) - sp.cylR;
+        }
+        return dot(d, sp.n0);
+    };
     std::vector<double> h(NG, 1e300);
     std::vector<Vec3> nn(NG, Vec3{0,0,0});
     std::vector<unsigned char> occ(NG, 0);
@@ -3692,7 +3857,7 @@ static bool build_surf_model(SurfPatch& sp, double cellHint)
         const std::vector<int>& b = bk[c];
         if((int)b.size() < 3){ ++empty; continue; }
         std::vector<double> hs; hs.reserve(b.size());
-        for(int i : b) hs.push_back(dot(sp.P[i]-sp.c0, sp.n0));
+        for(int i : b) hs.push_back(hOf(sp.P[i]));
         // 多值格：同一 (u,v) 上存在两个表面（薄板背面/翻边/侧面），
         // 中位高度会取到二者之间，梯度完全错误 —— 直接丢弃，交给邻域扩散。
         {
@@ -3757,8 +3922,22 @@ static bool build_surf_model(SurfPatch& sp, double cellHint)
     sp.mNu=nu; sp.mNv=nv; sp.mCell=cell; sp.mU0=minU; sp.mV0=minV;
     sp.mH.swap(h); sp.mNm.swap(nn); sp.mOcc.swap(occ);
     sp.modelOk = true;
-    fprintf(stderr, "[曲面] 曲面模型: %dx%d 格=%.1fmm 占用=%d/%d 多值格=%d 空格=%d\n",
-            nu, nv, cell, occN, (int)NG, multi, empty);
+    fprintf(stderr, "[曲面] 曲面模型: %dx%d 格=%.1fmm 占用=%d/%d 多值格=%d 空格=%d (cyl=%d 点=%d wU=%.1f wV=%.1f)\n",
+            nu, nv, cell, occN, (int)NG, multi, empty, (int)sp.cyl, m, wU, wV);
+    if(sp.cyl){
+        double rlo=1e18, rhi=-1e18, zlo=1e18, zhi=-1e18, rmax=0, rmin=1e18;
+        for(int i=0;i<m;++i){
+            const Vec3 d = sp.P[i]-sp.c0;
+            const Vec3 w = d - sp.cylAx*dot(d, sp.cylAx);
+            double rl = len(w);
+            rmin=std::min(rmin,rl); rmax=std::max(rmax,rl);
+            zlo=std::min(zlo,sp.P[i].z); zhi=std::max(zhi,sp.P[i].z);
+            rlo=std::min(rlo,dot(w,sp.cylR0)/std::max(1e-9,rl));
+            rhi=std::max(rhi,dot(w,sp.cylR0)/std::max(1e-9,rl));
+        }
+        fprintf(stderr, "[曲面] 圆柱块半径: %.1f..%.1fmm（R=%.1f） Z %.1f..%.1f  参考投影 %.2f..%.2f\n",
+                rmin, rmax, sp.cylR, zlo, zhi, rlo, rhi);
+    }
     return true;
 }
 
@@ -3767,9 +3946,9 @@ static bool build_surf_model(SurfPatch& sp, double cellHint)
 static bool surf_model_height(const SurfPatch& sp, const Vec3& p, double& hout)
 {
     if(!sp.modelOk) return false;
-    Vec3 d = p - sp.c0;
-    double fu = (dot(d, sp.eL)-sp.mU0)/sp.mCell;
-    double fv = (dot(d, sp.eS)-sp.mV0)/sp.mCell;
+    double pu,pv; surf_uv_of(sp, p, pu, pv);
+    double fu = (pu-sp.mU0)/sp.mCell;
+    double fv = (pv-sp.mV0)/sp.mCell;
     int i0=(int)std::floor(fu), j0=(int)std::floor(fv);
     if(i0 < 0 || j0 < 0 || i0+1 >= sp.mNu || j0+1 >= sp.mNv) return false;
     size_t c[4] = { (size_t)i0*sp.mNv+j0,       (size_t)(i0+1)*sp.mNv+j0,
@@ -3787,9 +3966,9 @@ static bool surf_model_height(const SurfPatch& sp, const Vec3& p, double& hout)
 static bool surf_model_query(const SurfPatch& sp, const Vec3& p, double& hout, Vec3& nout)
 {
     if(!sp.modelOk) return false;
-    Vec3 d = p - sp.c0;
-    double fu = (dot(d, sp.eL)-sp.mU0)/sp.mCell;
-    double fv = (dot(d, sp.eS)-sp.mV0)/sp.mCell;
+    double pu,pv; surf_uv_of(sp, p, pu, pv);
+    double fu = (pu-sp.mU0)/sp.mCell;
+    double fv = (pv-sp.mV0)/sp.mCell;
     int i0=(int)std::floor(fu), j0=(int)std::floor(fv);
     if(i0 < 0 || j0 < 0 || i0+1 >= sp.mNu || j0+1 >= sp.mNv) return false;
     size_t c[4] = { (size_t)i0*sp.mNv+j0,       (size_t)(i0+1)*sp.mNv+j0,
@@ -3828,10 +4007,72 @@ static void measure_surface_row_coverage(SurfPatch& sp, double spacing)
     sp.fitRms = std::sqrt(squaredError/(double)sp.P.size());
 }
 
+
 // 在曲面块上生成蛇形行（就地写回 sp.rowP/rowN/rowBeg）
 static bool gen_surface_rows(SurfPatch& sp, double L, double pstep, double fillHole,
                              int dirMode, double speed, bool& openContours)
 {
+    // ---- 圆柱面：按可展参数直接铺等距母线 ----
+    // 网格/ISO 追踪在柱面上会被"两层壁 + 端面圆角"一起带偏，实测周向行距 7~20mm
+    // 不匀（日志里的 12.00 是轴向覆盖口径，不是行距）、行首尾甩出端面、行间靠斜线
+    // 硬连。柱面的行本来就是"等距平行母线"，用 (u,v) 参数直接铺即可：
+    //   N = floor(弧长跨度/L)，锚点等弧长居中，行 = 定 v 变 u，法向 = 径向。
+    // 这不是对某种形状放行，而是任何可展柱面唯一的正确参数化。
+    if(sp.cyl && len(sp.cylAx) > 0.5){
+        auto uOf=[&](const Vec3& p){ return dot(p - sp.c0, sp.cylAx); };
+        auto vOf=[&](const Vec3& p){
+            const Vec3 d = p - sp.c0;
+            return std::atan2(dot(d, sp.cylR1), dot(d, sp.cylR0))*sp.cylR;
+        };
+        std::vector<double> us, vs;
+        us.reserve(sp.P.size()); vs.reserve(sp.P.size());
+        for(const Vec3& p : sp.P){
+            if(!sp.cylinder_pickable(p)) continue;      // 只取外壁正面窗口内的点
+            us.push_back(uOf(p)); vs.push_back(vOf(p));
+        }
+        if(us.size() > 50){
+            auto pct=[&](std::vector<double> v, double q){
+                if(v.empty()) return 0.0;
+                std::sort(v.begin(), v.end());
+                size_t k = (size_t)std::min(v.size()-1, (size_t)(q*(v.size()-1)));
+                return v[k];
+            };
+            const double uA = pct(us, 0.005), uB = pct(us, 0.995);
+            const double vA = pct(vs, 0.02),  vB = pct(vs, 0.98);
+            const double spanV = vB - vA;
+            if(uB - uA > 2.0*pstep && spanV > 0.5){
+                int N = (int)std::floor(spanV/L + 1e-9) + 1;   // 行数 = 间隔数+1
+                if(N < 1) N = 1;
+                const double gap = L;                            // 行距严格 = 工艺行距
+                const double v0 = vA + (spanV - gap*(double)(N-1))*0.5;   // 两端留等量空边
+                sp.rowP.clear(); sp.rowN.clear(); sp.rowBeg.clear();
+                sp.rowBeg.push_back(0);
+                const int nU = std::max(2, (int)std::floor((uB-uA)/pstep + 0.5) + 1);
+                const double du = (uB-uA)/(double)(nU-1);
+                for(int r=0;r<N;++r){
+                    const double v = v0 + gap*(double)r;
+                    const double a = v/sp.cylR;
+                    Vec3 rad = norm(sp.cylR0*std::cos(a) + sp.cylR1*std::sin(a));
+                    for(int j=0;j<nU;++j){
+                        const int jj = (r & 1) ? (nU-1-j) : j;          // 蛇形
+                        const double u = uA + du*(double)jj;
+                        sp.rowP.push_back(sp.c0 + sp.cylAx*u + rad*sp.cylR);
+                        sp.rowN.push_back(rad);
+                    }
+                    sp.rowBeg.push_back((int)sp.rowP.size());
+                }
+                sp.nRow   = N;
+                sp.rowGap = gap;
+                sp.cover  = (N>1) ? std::min(1.0, gap*(double)(N-1)/std::max(1e-6,spanV))
+                                  : std::min(1.0, spanV/std::max(1e-6,L));
+                sp.fitRms = 0.0;
+                fprintf(stderr, "[曲面] 圆柱解析布行: %d 行 行距=%.2fmm u=[%.1f,%.1f] v=[%.1f,%.1f] 点=%zu\n",
+                        N, gap, uA, uB, vA, vB, sp.rowP.size());
+                return true;
+            }
+        }
+    }
+
     openContours = false;
     const int m = (int)sp.P.size();
     if(m < 50 || L <= 0 || pstep <= 0) return false;
@@ -3853,8 +4094,8 @@ static bool gen_surface_rows(SurfPatch& sp, double L, double pstep, double fillH
     std::vector<Vec2> uv(m);
     double minU=1e18,maxU=-1e18,minV=1e18,maxV=-1e18;
     for(int i=0;i<m;++i){
-        Vec3 d = sp.P[i]-sp.c0;
-        uv[i] = Vec2{ dot(d, sp.eL), dot(d, sp.eS) };
+        double du,dv; surf_uv_of(sp, sp.P[i], du, dv);
+        uv[i] = Vec2{du,dv};
         minU=std::min(minU,uv[i].x); maxU=std::max(maxU,uv[i].x);
         minV=std::min(minV,uv[i].y); maxV=std::max(maxV,uv[i].y);
     }
@@ -3877,6 +4118,23 @@ static bool gen_surface_rows(SurfPatch& sp, double L, double pstep, double fillH
         ext1 = hi1-lo1; ext2 = hi2-lo2;
     }
     Vec3 eRow = a1, eIdx = a2;
+    // 圆柱面：行 = 母线（沿轴），行间推进 = 周向。PCA 主轴在 (轴向,弧长) 域里会被
+    // 噪声带偏十几度（实测偏 12.8°），一斜就变成螺旋行，走到 20mm 就出界。
+    // 母线本来就是圆柱面的行方向，这不是特判，是可展面的定义。
+    if(sp.cyl){
+        eRow = sp.cylAx;
+        eIdx = sp.cylR1;
+        ext1 = 0.0; ext2 = 0.0;
+        double lo1=1e18,hi1=-1e18,lo2=1e18,hi2=-1e18;
+        for(int i=0;i<m;++i){
+            const Vec3 d = sp.P[i]-sp.c0;
+            const double t1 = dot(d, sp.cylAx);
+            double pu,pv; surf_uv_of(sp, sp.P[i], pu, pv);
+            lo1=std::min(lo1,t1); hi1=std::max(hi1,t1);
+            lo2=std::min(lo2,pv); hi2=std::max(hi2,pv);
+        }
+        ext1 = hi1-lo1; ext2 = hi2-lo2;
+    }
     if(ext1 < ext2) std::swap(eRow, eIdx);          // 保证 eRow 是长的那一维
     if(dirMode == 2) std::swap(eRow, eIdx);         // 沿短边喷：行平行短边
 
@@ -3935,8 +4193,7 @@ static bool gen_surface_rows(SurfPatch& sp, double L, double pstep, double fillH
             std::vector<unsigned char> sec(NS, 0);
             int npj = 0;
             for(int i=0;i<m;++i){
-                Vec3 d = sp.P[i]-sp.c0;
-                double aa = dot(d, sp.eL), bb = dot(d, sp.eS);
+                double aa,bb; surf_uv_of(sp, sp.P[i], aa, bb);
                 if(std::fabs(aa) < 1e-9 && std::fabs(bb) < 1e-9) continue;
                 double th = std::atan2(bb, aa);
                 int k = (int)((th + 3.14159265358979)/(2.0*3.14159265358979)*(double)NS);
@@ -4022,17 +4279,37 @@ static bool gen_surface_rows(SurfPatch& sp, double L, double pstep, double fillH
         fprintf(stderr, "[曲面] 等高线分层: 高差=%.1fmm %zu 层 行距=%.1fmm\n",
                 hhi-hlo, anchors.size(), gap);
     }else{
-        for(int i=0;i<m;++i) iv[i]=dot(sp.P[i], eIdx);
+        // 锚点沿"横向坐标"分层。圆柱面上用周向**弧长**（v），不能再用平面投影：
+        // 投影把弧长压成弦长（φ50 半周弧长 78.5mm、投影只剩 49.6mm），
+        // 行数偏少、两端行落在陡壁外，覆盖率只有 19%。
+        if(sp.cyl){
+            for(int i=0;i<m;++i){ double pu,pv; surf_uv_of(sp, sp.P[i], pu, pv); iv[i]=pv; }
+        }else{
+            for(int i=0;i<m;++i) iv[i]=dot(sp.P[i], eIdx);
+        }
         std::vector<double> ivs = iv;
         lo = qt(ivs, 0.005); hi = qt(ivs, 0.995);
         D = hi - lo;
         if(D < L*0.5) return false;
-        int N = (int)std::floor(D/L + 0.5);
-        if(N < 1) N = 1;
-        if(N > 2000) N = 2000;
-        gap = D/(double)N;
-        anchors.reserve(N);
-        for(int k=0;k<N;++k) anchors.push_back(lo + (k+0.5)*gap);
+        // 圆柱面：行距严格取工艺行距 L（不再"D/N 均分"），行数按弧长定，两端留同样空边。
+        // 用 D/N 均分会把 76.8mm 弧切成 6 段、行距变 12.8 —— 看上去既不是 12 行距、
+        // 又少一行；用 ceil 压到 10.97 则行距比工艺值还密。
+        if(sp.cyl){
+            int N = std::max(1, (int)std::floor(D/L + 1e-9));
+            if(N > 2000) N = 2000;
+            gap = L;
+            const double start = lo + (D - (double)(N-1)*L)*0.5;
+            anchors.reserve((size_t)N);
+            for(int k=0;k<N;++k) anchors.push_back(start + (double)k*L);
+            sp.rowGap = gap;
+        }else{
+            int N = (int)std::floor(D/L + 0.5);
+            if(N < 1) N = 1;
+            if(N > 2000) N = 2000;
+            gap = D/(double)N;
+            anchors.reserve(N);
+            for(int k=0;k<N;++k) anchors.push_back(lo + (k+0.5)*gap);
+        }
     }
     sp.rowGap = gap;                 // 沿曲面的实际行距
     if(std::getenv("SPRAYTRAJ_DUMP"))
@@ -4165,6 +4442,84 @@ static bool gen_surface_rows(SurfPatch& sp, double L, double pstep, double fillH
     }
     sp.nRow = rowsMade;
 
+    // ---- 圆柱面：法向强制径向 + 行端点沿轴对齐（规整回型）----
+    // 两件事都会毁掉"规整"：
+    //   ① 逐点 PCA 法向在端部被端面圆角带偏，实测偏 24°（枪位半径 116~125 飘，
+    //      100mm 枪位放大成 9mm 横移，行与行互相穿插）；
+    //   ② 各行沿轴走到点云边界就停，端点参差 388~477mm，行间连接只能斜着插值。
+    // 柱面的法向就是径向、行就该是等长的母线，所以这里直接按几何定死。
+    if(sp.cyl && sp.nRow > 0){
+        fprintf(stderr, "[曲面dbg] 端点对齐 enter: cyl=%d nRow=%d pts=%zu\n", (int)sp.cyl, sp.nRow, sp.rowP.size());
+        auto uOf=[&](const Vec3& p){ return dot(p - sp.c0, sp.cylAx); };
+        std::vector<double> ub((size_t)sp.nRow), ue((size_t)sp.nRow);
+        for(int r=0;r<sp.nRow;++r){
+            const double u0 = uOf(sp.rowP[(size_t)sp.rowBeg[(size_t)r]]);
+            const double u1 = uOf(sp.rowP[(size_t)sp.rowBeg[(size_t)r+1]-1]);
+            ub[(size_t)r] = std::min(u0,u1);          // 蛇形行方向相反，先归一到 min/max
+            ue[(size_t)r] = std::max(u0,u1);
+        }
+        auto medv=[&](std::vector<double> v){
+            if(v.empty()) return 0.0;
+            std::nth_element(v.begin(), v.begin()+v.size()/2, v.end());
+            return v[v.size()/2];
+        };
+        const double uA = medv(ub), uB = medv(ue);
+        const double uLo = std::min(uA,uB), uHi = std::max(uA,uB);
+        std::vector<Vec3> P2, N2;
+        P2.reserve(sp.rowP.size()+64); N2.reserve(sp.rowN.size()+64);
+        std::vector<int> B2; B2.push_back(0);
+        auto radialOf = [&](const Vec3& p) -> Vec3{
+            const Vec3 d = p - sp.c0;
+            const Vec3 w = d - sp.cylAx*dot(d, sp.cylAx);
+            return len(w) > 1e-6 ? norm(w) : Vec3{0,0,1};
+        };
+        for(int r=0;r<sp.nRow;++r){
+            const int b = sp.rowBeg[(size_t)r], e = sp.rowBeg[(size_t)r+1];
+            if(e - b < 2) continue;
+            const bool fwd = (uOf(sp.rowP[(size_t)b]) <= uOf(sp.rowP[(size_t)e-1]));
+            std::vector<Vec3> rp, rn;
+            for(int k=b;k<e;++k){
+                const double u = uOf(sp.rowP[(size_t)k]);
+                if(u < uLo-1e-6 || u > uHi+1e-6) continue;     // 截掉甩出端面的斜尾
+                rp.push_back(sp.rowP[(size_t)k]); rn.push_back(radialOf(sp.rowP[(size_t)k]));
+            }
+            if(rp.size() < 2) continue;          // 该行被截空，直接丢弃
+            // 短的那头沿轴补到公共端点（管是直的，外推安全）
+            std::vector<Vec3> head, tail;      // head 靠近行首，tail 靠近行尾
+            for(int side=0; side<2; ++side){
+                const bool atFront = (side == 0);
+                const Vec3 endP = atFront ? rp.front() : rp.back();
+                const double uEnd = uOf(endP);
+                const double uTgt = fwd ? (atFront ? uLo : uHi) : (atFront ? uHi : uLo);
+                const double need = uTgt - uEnd;
+                if(std::fabs(need) < 1e-6) continue;
+                const double sgn = (need > 0 ? 1.0 : -1.0);
+                const int nAdd = (int)std::floor(std::fabs(need)/pstep + 1e-9);
+                for(int j=1;j<=nAdd;++j){
+                    const Vec3 p = endP + sp.cylAx*(sgn*(double)j*pstep);
+                    if(uOf(p) > uHi+1e-6 || uOf(p) < uLo-1e-6) break;
+                    if(atFront) head.push_back(p); else tail.push_back(p);
+                }
+            }
+            std::vector<Vec3> rp2, rn2;
+            rp2.reserve(head.size()+rp.size()+tail.size());
+            rn2.reserve(head.size()+rn.size()+tail.size());
+            for(size_t j=head.size(); j-- > 0;){ rp2.push_back(head[j]); rn2.push_back(radialOf(head[j])); }
+            rp2.insert(rp2.end(), rp.begin(), rp.end());
+            rn2.insert(rn2.end(), rn.begin(), rn.end());
+            for(size_t j=0;j<tail.size();++j){ rp2.push_back(tail[j]); rn2.push_back(radialOf(tail[j])); }
+            P2.insert(P2.end(), rp2.begin(), rp2.end());
+            N2.insert(N2.end(), rn2.begin(), rn2.end());
+            B2.push_back((int)P2.size());
+        }
+        if(B2.size() >= 2){
+            fprintf(stderr, "[曲面dbg] 端点对齐: u=[%.1f,%.1f] 点 %zu->%zu 行 %d->%d\n",
+                    uLo, uHi, sp.rowP.size(), P2.size(), sp.nRow, (int)B2.size()-1);
+            sp.rowP.swap(P2); sp.rowN.swap(N2); sp.rowBeg.swap(B2);
+            sp.nRow = (int)sp.rowBeg.size()-1;
+        }
+    }
+
     // ---- 跨行姿态一致化：同一位置、不同行的法向必须一致 ----
     // 行内低通（上面每一步）只在**沿行方向**平滑，管不了"相邻行在同一 (u,v)
     // 处法向不一致"。而相邻行法向差 6° 就足以在 100mm 枪位处横移 10.5mm >>
@@ -4189,9 +4544,9 @@ static bool gen_surface_rows(SurfPatch& sp, double L, double pstep, double fillH
         const size_t NG=(size_t)nu*(size_t)nv;
         std::vector<std::vector<int>> bk(NG);
         for(size_t k=0;k<sp.rowP.size();++k){
-            Vec3 d=sp.rowP[k]-sp.c0;
-            int iu=(int)std::floor((dot(d,sp.eL)-sp.mU0)/cell2);
-            int iv2=(int)std::floor((dot(d,sp.eS)-sp.mV0)/cell2);
+            double pu,pv; surf_uv_of(sp, sp.rowP[k], pu, pv);
+            int iu=(int)std::floor((pu-sp.mU0)/cell2);
+            int iv2=(int)std::floor((pv-sp.mV0)/cell2);
             if(iu<0||iv2<0||iu>=nu||iv2>=nv) continue;
             bk[(size_t)iu*nv+iv2].push_back((int)k);
         }
@@ -4217,9 +4572,9 @@ static bool gen_surface_rows(SurfPatch& sp, double L, double pstep, double fillH
         sm_blur_vec(fn, foc, nu, nv, 4);   // 只在"确有行点"的格上平滑，别把点云法向混进来
         int rep=0;
         for(size_t k=0;k<sp.rowP.size();++k){
-            Vec3 d=sp.rowP[k]-sp.c0;
-            double fu=(dot(d,sp.eL)-sp.mU0)/cell2;
-            double fv=(dot(d,sp.eS)-sp.mV0)/cell2;
+            double pu,pv; surf_uv_of(sp, sp.rowP[k], pu, pv);
+            double fu=(pu-sp.mU0)/cell2;
+            double fv=(pv-sp.mV0)/cell2;
             int i0=(int)std::floor(fu), j0=(int)std::floor(fv);
             if(i0<0||j0<0||i0+1>=nu||j0+1>=nv) continue;
             const double aa=fu-i0, bb=fv-j0;
@@ -4363,8 +4718,8 @@ static bool build_surface_mesh(const SurfPatch& sp, double fillHole,
     std::vector<Vec2> uv(m);
     double minU=1e18,maxU=-1e18,minV=1e18,maxV=-1e18;
     for(int i=0;i<m;++i){
-        Vec3 d = sp.P[i]-sp.c0;
-        uv[i] = Vec2{ dot(d, sp.eL), dot(d, sp.eS) };
+        double du,dv; surf_uv_of(sp, sp.P[i], du, dv);
+        uv[i] = Vec2{du,dv};
         minU=std::min(minU,uv[i].x); maxU=std::max(maxU,uv[i].x);
         minV=std::min(minV,uv[i].y); maxV=std::max(maxV,uv[i].y);
     }
@@ -4472,7 +4827,7 @@ static bool build_surface_mesh(const SurfPatch& sp, double fillHole,
             double u = minU + wU*(double)iu/(double)(nU-1);
             double vv= minV + wV*(double)iv2/(double)(nV-1);
             double hq;
-            if(surf_model_height(sp, sp.c0 + sp.eL*u + sp.eS*vv + sp.n0*h[k], hq)){
+            if(surf_model_height(sp, surf_xyz_of(sp, u, vv, h[k]), hq)){
                 h[k] = hq; ++rep;
             }
         }
@@ -4499,7 +4854,7 @@ static bool build_surface_mesh(const SurfPatch& sp, double fillHole,
                 // 中位高度会让相邻三角面二面角 p95 到 26°（用户看到的就是
                 // "曲面不规则、曲率不一致"）。模型查不到时回退原高度。
                 double hh = h[cc[q]];
-                verts.push_back(sp.c0 + sp.eL*u + sp.eS*vv + sp.n0*hh);
+                verts.push_back(surf_xyz_of(sp, u, vv, hh));
                 vid[cc[q]]=(int)verts.size()-1;
             }
             idx4[q]=vid[cc[q]];
@@ -5117,6 +5472,25 @@ static BoxFit fit_observed_box(const std::vector<Vec3>& points, const CloudNorma
             if(box_surface_point(points[k], cn.nor[k], seg.pl)) wall.support.push_back(k);
         if(wall.support.size() < minPoints ||
            planar_short_width(points,wall.support,seg.pl.n) < 4.0*kReconGap) continue;
+        // 壁还得"像一块壁"：面内长宽比 ≤4:1。椅子腿面实测 40×500（12.5:1）这类
+        // 细长条不该算盒壁——它既撑不起一个盒面，也没法在盒模式下布行。
+        {
+            const Vec3 nseg = seg.pl.n;
+            Vec3 nu = norm(cross(nseg, std::fabs(nseg.z) < 0.9 ? Vec3{0,0,1} : Vec3{1,0,0}));
+            const Vec3 nv = cross(nseg, nu);
+            double u0=1e30,u1=-1e30,v0=1e30,v1=-1e30;
+            for(int k : wall.support){
+                const double a = dot(points[k],nu), b = dot(points[k],nv);
+                u0=std::min(u0,a); u1=std::max(u1,a); v0=std::min(v0,b); v1=std::max(v1,b);
+            }
+            const double eu = u1-u0, ev = v1-v0;
+            const double wmin = std::min(eu,ev), wmax = std::max(eu,ev);
+            if(wmax > 4.0*wmin || wmin*wmax < 16.0*kReconGap*kReconGap){
+                fprintf(stderr, "[盒体] 壁面%zu 判为长条/过小(%.0f×%.0fmm，长宽比 %.1f)，不参与盒匹配\n",
+                        i, wmax, wmin, wmax/std::max(1e-9,wmin));
+                continue;
+            }
+        }
         const size_t stride = (wall.support.size()+399)/400;
         for(size_t k=0; k<wall.support.size(); k+=stride) wall.sampled.push_back(wall.support[k]);
         walls.push_back(std::move(wall));
@@ -5127,6 +5501,8 @@ static BoxFit fit_observed_box(const std::vector<Vec3>& points, const CloudNorma
     constexpr double alignTol = 0.978;                      // cos(12°)
     constexpr double edgeTol = 2.0*kReconGap;
     constexpr double minSeparation = 3.0*kReconGap;
+
+
     struct Extents { std::array<double,3> lo, hi, mid; int axis; double align; };
     std::vector<Extents> ext(walls.size());
     std::vector<double> q;
@@ -5195,7 +5571,12 @@ static BoxFit fit_observed_box(const std::vector<Vec3>& points, const CloudNorma
                     contactQuality += 1.0-0.5*std::max(dp,dr)/edgeTol;
                 }
             }
-            if(contacts < 2) continue;
+            // 盒子的壁必须两两在棱上相接：真盒体 box.ply 实测 contacts 8/8、得分 0.884；
+            // 椅子只有 2/8（靠背↔座面、座面↔侧框），其余壁彼此并不共棱，得分 0.745 也能
+            // 过老门槛（contacts≥2 且 score≥0.64），于是被凑成"5/6 壁盒体"。
+            // 这里按"共棱覆盖率 ≥60% 且至少 3 条棱"卡：椅子 2/8 → 拒；真盒 8/8 → 过；
+            // 只看到 3 面墙的残缺盒（possible=3、contacts=2）仍能过。
+            if(contacts < 3 || (double)contacts < 0.6*(double)possibleContacts) continue;
             size_t covered = 0;
             double normalQuality = 0.0;
             ++frameId;
@@ -5613,6 +5994,161 @@ static bool patch_has_orthogonal_walls(const std::vector<Vec3>& P, const CloudNo
     return matched;
 }
 
+// ---- 圆柱面判定：紧公差下能剥出 6 个"平面"是圆柱的常态，不能据此判成多面体 ----
+// 为什么需要：D50 圆管在 2.4mm 公差下被剥成 6 个平面覆盖 93.9%，于是走了"多面体 →
+// 退回平面分割"，被切成 24/40/58mm 窄带；窄带再被最小宽度门限和平面性门限逐条拒掉，
+// 整根管一行不出。圆柱的几何事实是"法向共面（都在垂直于轴的平面内）+ 到一个圆的径向
+// 残差小"，用这两条就能把它和多面体（法向成对反向平行）区分开。
+// 判据（同时满足）：
+//   ① 法向二阶矩的最小特征向量（轴）上，法向的 |dot| 中位数 <= 0.15 → 法向共面；
+//   ② 把点投到垂直于轴的平面，Kasa 拟合圆：半径 5~300mm，径向残差 <= max(1.5, 0.05R)；
+//   ③ 沿轴跨度 >= max(4*reconGap, 1.5R) —— 长管/筒，不是一小片被扫弯的碎面。
+// 环境变量 SPRAYTRAJ_CYL=0 可关掉这条（便于 A/B）。
+static bool patch_is_cylinder(const std::vector<Vec3>& P, const CloudNormals& cn,
+                              const std::vector<int>& blockIn, double reconGap,
+                              Vec3& outAxis, double& outR, double& outResid)
+{
+    if(const char* e = std::getenv("SPRAYTRAJ_CYL")) if(e[0]=='0') return false;
+    const size_t n = blockIn.size();
+    if(n < 500) return false;
+
+    double S[3][3] = {{0,0,0},{0,0,0},{0,0,0}};
+    for(int i : blockIn){
+        const Vec3& q = cn.nor[(size_t)i];
+        S[0][0] += q.x*q.x; S[0][1] += q.x*q.y; S[0][2] += q.x*q.z;
+        S[1][1] += q.y*q.y; S[1][2] += q.y*q.z; S[2][2] += q.z*q.z;
+    }
+    S[1][0]=S[0][1]; S[2][0]=S[0][2]; S[2][1]=S[1][2];
+    for(int a=0;a<3;++a) for(int b=0;b<3;++b) S[a][b] /= (double)n;
+    const double tr = S[0][0]+S[1][1]+S[2][2];
+    // 最小特征向量：对 (tr*I - S) 做幂迭代，最大特征方向即 S 的最小特征方向
+    double v[3] = {0.5773502691, 0.5773502691, 0.5773502691};
+    for(int it=0; it<60; ++it){
+        double w[3];
+        for(int a=0;a<3;++a){
+            double s = 0.0;
+            for(int b=0;b<3;++b) s += ((a==b ? tr : 0.0) - S[a][b]) * v[b];
+            w[a] = s;
+        }
+        const double nn = std::sqrt(w[0]*w[0]+w[1]*w[1]+w[2]*w[2]);
+        if(nn < 1e-12) return false;
+        v[0]=w[0]/nn; v[1]=w[1]/nn; v[2]=w[2]/nn;
+    }
+    const Vec3 ax{v[0],v[1],v[2]};
+
+    std::vector<double> ad; ad.reserve(n);
+    for(int i : blockIn) ad.push_back(std::fabs(dot(cn.nor[(size_t)i], ax)));
+    std::nth_element(ad.begin(), ad.begin()+ad.size()/2, ad.end());
+    const double medAbs = ad[ad.size()/2];
+    if(medAbs > 0.15) return false;
+
+    Vec3 c{0,0,0};
+    for(int i : blockIn) c = c + P[(size_t)i];
+    c = c*(1.0/(double)n);
+    Vec3 seed = (std::fabs(ax.x) < 0.9) ? Vec3{1.0,0.0,0.0} : Vec3{0.0,1.0,0.0};
+    Vec3 u = norm(cross(ax, seed));
+    if(!(std::fabs(u.x)+std::fabs(u.y)+std::fabs(u.z) > 1e-9)) return false;
+    const Vec3 v2 = cross(ax, u);
+
+    // Kasa 圆拟合：2a*u + 2b*v + k = u^2+v^2
+    double A[3][3] = {{0,0,0},{0,0,0},{0,0,0}}, B[3] = {0,0,0};
+    double spanLo = 1e30, spanHi = -1e30;
+    for(int i : blockIn){
+        const Vec3 w = P[(size_t)i] - c;
+        const double uu = dot(w,u), vv = dot(w,v2), hh = dot(w,ax);
+        if(hh < spanLo) spanLo = hh; if(hh > spanHi) spanHi = hh;
+        const double row[3] = {2.0*uu, 2.0*vv, 1.0};
+        const double rhs = uu*uu + vv*vv;
+        for(int a=0;a<3;++a){
+            for(int b=0;b<3;++b) A[a][b] += row[a]*row[b];
+            B[a] += row[a]*rhs;
+        }
+    }
+    // 3x3 主元消去
+    for(int col=0; col<3; ++col){
+        int piv = col;
+        for(int r=col+1;r<3;++r) if(std::fabs(A[r][col]) > std::fabs(A[piv][col])) piv = r;
+        if(std::fabs(A[piv][col]) < 1e-9) return false;
+        if(piv != col){
+            for(int k2=0;k2<3;++k2) std::swap(A[col][k2], A[piv][k2]);
+            std::swap(B[col], B[piv]);
+        }
+        for(int r=col+1;r<3;++r){
+            const double f = A[r][col]/A[col][col];
+            for(int k2=col;k2<3;++k2) A[r][k2] -= f*A[col][k2];
+            B[r] -= f*B[col];
+        }
+    }
+    double x[3];
+    for(int r=2;r>=0;--r){
+        double s = B[r];
+        for(int k2=r+1;k2<3;++k2) s -= A[r][k2]*x[k2];
+        x[r] = s/A[r][r];
+    }
+    const double cu = x[0], cv = x[1];
+    const double R2 = cu*cu + cv*cv + x[2];
+    if(R2 <= 1.0) return false;
+    double R = std::sqrt(R2);
+    double sse = 0.0;
+    double nEff = (double)n;
+    for(int i : blockIn){
+        const Vec3 w = P[(size_t)i] - c;
+        const double du = dot(w,u)-cu, dv = dot(w,v2)-cv;
+        const double e = std::sqrt(du*du+dv*dv) - R;
+        sse += e*e;
+    }
+    double resid = std::sqrt(sse/(double)n);
+    // ---- 壁厚双层：按半径主峰取"最外那一层"再算残差 ----
+    // 薄壁管/壳的点云里同时有外表面和内表面（φ50x500 管：r=25 与 r=22，壁厚 3mm）。
+    // 全体点拟合出来的是"平均半径"，残差 ≈ 半个壁厚，直接顶穿 resid 门限
+    // max(1.5, 0.05R) → 圆柱识别失败 → 后面的"径向定向 + 可喷半球裁剪"整段被跳过，
+    // 整块按平均法向统一翻向，逐点法向一半朝里，枪位验收量出 2.5mm（=壁厚），整根管拒喷。
+    // 这里取点数最多的半径层（通常是最外表面）作为圆柱面，残差也只算这一层。
+    {
+        std::vector<double> rr((size_t)n);
+        for(size_t q=0;q<n;++q){
+            const Vec3 w = P[(size_t)blockIn[q]] - c;
+            const double du = dot(w,u)-cu, dv = dot(w,v2)-cv;
+            rr[q] = std::sqrt(du*du+dv*dv);
+        }
+        double rlo=1e30, rhi=-1e30;
+        for(double r : rr){ rlo=std::min(rlo,r); rhi=std::max(rhi,r); }
+        if(rhi-rlo > 0.8 && rlo > 1.0){
+            const int nb = std::max(4, (int)std::min(800.0, std::ceil((rhi-rlo)/0.5)));
+            std::vector<int> hc((size_t)nb, 0);
+            for(double r : rr){
+                int b = (int)std::floor((r-rlo)/0.5);
+                if(b<0) b=0; if(b>=nb) b=nb-1;
+                hc[(size_t)b]++;
+            }
+            int bb=0;
+            for(int b=1;b<nb;++b) if(hc[(size_t)b] > hc[(size_t)bb]) bb=b;
+            const double rPeak = rlo + ((double)bb+0.5)*0.5;
+            const double band = std::max(1.0, 0.04*rPeak);
+            double sse2 = 0.0; size_t cnt = 0;
+            for(size_t q=0;q<n;++q){
+                if(std::fabs(rr[q]-rPeak) > band) continue;
+                const double e = rr[q] - rPeak;
+                sse2 += e*e; ++cnt;
+            }
+            if(cnt >= n/3 && cnt >= 400){       // 主峰至少占三分之一才算"一层"
+                R = rPeak; sse = sse2; nEff = (double)cnt;
+                resid = std::sqrt(sse/nEff);
+                fprintf(stderr, "[曲面] 圆柱半径分层: 主峰 r=%.1fmm 占 %.0f%%（全体拟合 r=%.1fmm 残差 %.2f→%.2fmm）\n",
+                        rPeak, 100.0*(double)cnt/(double)n, std::sqrt(R2), 
+                        std::sqrt(sse/(double)n), resid);
+            }
+        }
+    }
+    const double span = spanHi - spanLo;
+    if(R < 5.0 || R > 300.0) return false;
+    if(resid > std::max(1.5, 0.05*R)) return false;
+    if(span < std::max(4.0*reconGap, 1.5*R)) return false;
+
+    outAxis = ax; outR = R; outResid = resid;
+    return true;
+}
+
 // 曲面块检测：找"法向局部连续"的最大连通块，再判断它平不平。
 //   * 连通条件用**相邻点**法向夹角 < 20°，不是"与种子夹角"——否则弯过 60°
 //     的曲面会被种子法向切成几块（这正是原来被硬切成 8 个平面的原因）；
@@ -5679,6 +6215,8 @@ static bool detect_curved_patch(const std::vector<Vec3>& P, const CloudNormals& 
     }
 
     // ---- 多平面件排除：能拆成几个精确平面 → 不是曲面，退回平面分割 ----
+    Vec3 cylAx{0,0,1}; double cylR = 0.0, cylRes = 0.0; Vec3 cylC{0,0,0};
+    bool isCyl = false;              // 圆柱面：留给后面"可喷半球裁剪 + 径向定向"用
     {
         // 公差取 0.2×重建尺度（12mm → 2.4mm）：既容得下现场点云的墙面噪声（~0.5mm），
         // 又远小于"浅曲面被切成薄带"的厚度，避免把 sag 30mm 级的缓曲面误判成多面体
@@ -5690,7 +6228,14 @@ static bool detect_curved_patch(const std::vector<Vec3>& P, const CloudNormals& 
         fprintf(stderr, "[曲面] 多平面校验: 紧公差(%.1fmm)剥离 %d 个平面覆盖 %.1f%%%s\n",
                 tolPl, np, cov*100.0,
                 poly ? " → 多面体，退回平面分割" : "（未达 93%）");
-        if(poly) return false;
+        Vec3 cylAxL; double cylRL = 0.0, cylResL = 0.0;
+        isCyl = patch_is_cylinder(P, cn, outInl, reconGap, cylAxL, cylRL, cylResL);
+        if(isCyl){ cylAx = cylAxL; cylR = cylRL; cylRes = cylResL; }
+        if(isCyl){
+            fprintf(stderr, "[曲面] 圆柱面校验: 轴=(%.3f,%.3f,%.3f) 半径=%.1fmm 径向残差RMS=%.2fmm → 按曲面块走，不拆平面\n",
+                    cylAx.x, cylAx.y, cylAx.z, cylR, cylRes);
+        }
+        if(poly && !isCyl) return false;
 
         // 闭合多面体的平面法向必然成对出现（±X/±Y/±Z），曲面薄带的法向则是单向连续铺开的。
         // 盒子/棱柱这类件面数常超过 nmax，覆盖率天然到不了 93%，光看覆盖率会把整个盒子
@@ -5709,7 +6254,7 @@ static bool detect_curved_patch(const std::vector<Vec3>& P, const CloudNormals& 
                     }
                 }
             }
-            if(paired >= 2){
+            if(paired >= 2 && !isCyl){
                 fprintf(stderr, "[曲面] 多平面校验: %d 对反向平行面(≥2) → 闭合多面体，退回平面分割\n", paired);
                 return false;
             }
@@ -5786,6 +6331,39 @@ static bool detect_curved_patch(const std::vector<Vec3>& P, const CloudNormals& 
         break;
     }
 
+    // ---- 圆柱面：只保留"可喷半球"，并按径向朝外定向 ----
+    // 整圈圆管（360°）没有单一可喷侧：下半圈的法向朝下，枪只能从台面下面伸进去。
+    // 以前整块按 +Z 半球定向，下半圈的点被翻成朝内，射线一进去就在对面壁 47.9mm 处停下，
+    // 整块被判"枪伸不进"（实测 +n=47.9 / -n=-1.0，allowFlip=false 直接拒）。
+    // 这里按轴线做径向朝外定向，再按可喷角度窗口（默认 130°）裁掉朝下的半球。
+    if(isCyl){
+        Vec3 cc{0,0,0};
+        for(int i : outInl) cc = cc + P[(size_t)i];
+        cc = cc*(1.0/(double)std::max<size_t>(1,outInl.size()));
+        cylC = cc;
+        double win = 90.0;    // 半角：只喷抱得住的正面半周（180° 弧）
+        if(const char* e = std::getenv("SPRAYTRAJ_CYL_WIN")){ double v=atof(e); if(v>0.0 && v<=180.0) win=v; }
+        const double cosWin = std::cos(win*3.141592653589793/180.0);
+        std::vector<int> keep; keep.reserve(outInl.size());
+        // 壁厚双层：内表面（r 比外层小一个壁厚）不是可喷面，先剔掉，否则
+        // 高度场里同一 (u,v) 有两层高度（多值格），布行只剩窄带、覆盖率个位数。
+        const double rTol = std::max(1.0, 0.08*cylR);
+        size_t nInner = 0, nOff = 0;
+        for(int i : outInl){
+            const Vec3 w = P[(size_t)i] - cc;
+            const double rl = len(w - cylAx*dot(w, cylAx));
+            if(rl < cylR - rTol){ ++nInner; continue; }   // 内层（壁厚/双层）
+            if(rl > cylR + rTol){ ++nOff; continue; }     // 不在本柱面上（支撑/背景/端盖外圈）
+            const Vec3 r = norm(w - cylAx*dot(w, cylAx));
+            if(r.z < cosWin) continue;    // 朝下/超出可喷窗口的半球
+            keep.push_back(i);
+        }
+        fprintf(stderr, "[曲面] 圆柱可喷侧: 保留 %zu/%zu 点（窗口 %.0f°，R=%.1fmm，剔内层 %zu 点，离柱面 %zu 点）\n",
+                keep.size(), outInl.size(), win, cylR, nInner, nOff);
+        if(keep.size() < 500) return false;
+        outInl.swap(keep);
+    }
+
     // ---- 组装 SurfPatch ----
     sp.P.clear(); sp.N.clear();
     sp.P.reserve(outInl.size()); sp.N.reserve(outInl.size());
@@ -5794,6 +6372,12 @@ static bool detect_curved_patch(const std::vector<Vec3>& P, const CloudNormals& 
         sp.P.push_back(P[i]);
         Vec3 ni = norm(cn.nor[i]);
         if(len(ni) < 0.5) ni = nf;
+        // 圆柱面：逐点法向按径向朝外定符号（PCA 法向本身无符号，整圈时不能靠 n0 统一）
+        if(isCyl){
+            const Vec3 w = P[(size_t)i] - cylC;
+            const Vec3 r = norm(w - cylAx*dot(w, cylAx));
+            if(dot(ni, r) < 0) ni = ni*(-1.0);
+        }
         sp.N.push_back(ni);
         nsum = nsum + ni;
     }
@@ -5811,6 +6395,34 @@ static bool detect_curved_patch(const std::vector<Vec3>& P, const CloudNormals& 
     sp.eL = norm(cross(Vec3{0,0,1}, n0));
     if(len(sp.eL) < 1e-6) sp.eL = Vec3{1,0,0};
     sp.eS = norm(cross(n0, sp.eL));
+
+    // ---- 圆柱：换成可展展开参数域（轴向 u + 周向弧长 v）----
+    // 这不是给某种形状开后门，而是"面是可展柱面"时唯一正确的参数化：
+    // 沿平均平面投影会把弧长压成弦长，行距就成了弦距，端部行落到陡壁外。
+    if(isCyl){
+        sp.cyl  = true;
+        sp.cylAx = cylAx;
+        sp.cylR  = cylR;
+        sp.c0    = cylC;              // 展开坐标以轴上的点为原点（u=0 在工件中截面）
+        Vec3 w = n0 - cylAx*dot(n0, cylAx);
+        if(len(w) < 1e-6) w = Vec3{0,0,1} - cylAx*dot(Vec3{0,0,1}, cylAx);
+        if(len(w) < 1e-6) w = Vec3{1,0,0} - cylAx*cylAx.x;
+        sp.cylR0 = norm(w);
+        sp.cylR1 = norm(cross(cylAx, sp.cylR0));
+        sp.cylWin = 90.0;
+        if(const char* e = std::getenv("SPRAYTRAJ_CYL_WIN")){ double v=atof(e); if(v>0.0 && v<=180.0) sp.cylWin=v; }
+        // 轴向半长：取全体点 |u| 的 99.5% 分位，避免个别端面噪点把行拉长
+        {
+            std::vector<double> us;
+            us.reserve(outInl.size());
+            for(int i : outInl) us.push_back(std::fabs(dot(P[(size_t)i]-sp.c0, cylAx)));
+            if(!us.empty()){
+                size_t k = (size_t)((us.size()-1)*0.995);
+                std::nth_element(us.begin(), us.begin()+k, us.end());
+                sp.cylHalfLen = us[k];
+            }
+        }
+    }
 
     sp.tree.init(sp.P);
 
@@ -7084,9 +7696,20 @@ static void spray_traj_core(
                     surf.P.reserve(segs[mi].inl.size());
                     surf.N.reserve(segs[mi].inl.size());
                     for(int k : segs[mi].inl){
+                        // 圆柱块：合并/吸收进来的侧面点里混着内壁和下半圈，
+                        // 必须按同一把尺子重新筛（否则可喷侧裁剪被整块冲掉，
+                        // 参数域又变回整圈 360°、布行退化成稀疏十几行）。
+                        if(surf.cyl && !surf.cylinder_pickable(Pf[k])) continue;
                         surf.P.push_back(Pf[k]);
-                        const Vec3 n = cn.nor[k];
-                        surf.N.push_back(dot(n, surf.n0) < 0.0 ? n*(-1.0) : n);
+                        Vec3 n = cn.nor[k];
+                        if(surf.cyl){
+                            const Vec3 w = Pf[k] - surf.c0;
+                            const Vec3 wp = w - surf.cylAx*dot(w, surf.cylAx);
+                            if(dot(n, wp) < 0.0) n = n*(-1.0);      // 按径向朝外
+                        }else if(dot(n, surf.n0) < 0.0){
+                            n = n*(-1.0);
+                        }
+                        surf.N.push_back(n);
                     }
                     surf.tree.init(surf.P);
                     segs[mi].pl = {surf.n0, -dot(surf.n0,surf.c0), surf.c0};
@@ -7760,7 +8383,7 @@ static void spray_traj_core(
                 // 只在"整面全碎"时丢，不做逐环丢（逐环丢要重建网格，且 curved 用例
                 // "一块真实斜面带碎成 3 块"会被误伤，见 5722 行的教训）。
                 if(!isBox && planeFrag[i] && planeLoops[i].size() > 1){
-                    double ringShare = 0.10;   // 与 D5 同口径（用户 2026-11-20 14:19：3% → 10%）
+                    double ringShare = 0.10;
                     if(const char* e = std::getenv("SPRAYTRAJ_RING_SHARE")){
                         const double rv = std::atof(e);
                         if(rv >= 0.0) ringShare = rv;
@@ -7774,10 +8397,11 @@ static void spray_traj_core(
                                 if(pointInPoly(q, planeLoops[i][r])){ ++cnt[r]; break; }
                         }
                         size_t mx = 0; for(size_t c2 : cnt) mx = std::max(mx, c2);
-                        const double share = (double)mx / (double)std::max<size_t>(1, Pf.size());
+                        const size_t faceCount = segs[i].inl.size();
+                        const double share = (double)mx / (double)faceCount;
                         if(mx > 0 && share < ringShare){
-                            fprintf(stderr, "[split] 环级丢弃: 面%zu 碎片化 %zu 环，最大环仅 %zu 点 = %.2f%% < %.1f%% → 整面不喷\n",
-                                    i, planeLoops[i].size(), mx, share*100.0, ringShare*100.0);
+                            fprintf(stderr, "[split] 环级丢弃: 面%zu 碎片化 %zu 环，最大环 %zu/%zu 点 (%.2f%%) < %.1f%% → 整面不喷\n",
+                                    i, planeLoops[i].size(), mx, faceCount, share*100.0, ringShare*100.0);
                             res.planes[wi].polyVertCount = 0;
                             res.planes[wi].polyTriCount  = 0;
                             continue;
@@ -8293,6 +8917,7 @@ static void spray_traj_core(
     KdTree candidateTree;
     bool usedCandidateCheck = false;
     std::vector<char> boxFacePlanned(isBox ? segs.size() : 0, 0);
+    std::vector<char> boxFaceOutsideWindow(isBox ? segs.size() : 0, 0);
 
     // ---- 面几何"挡板"清单 ----
     // 只拿点云测距会看漏两种地方：
@@ -8959,6 +9584,11 @@ static void spray_traj_core(
             continue;
         }
         bool needsCandidateCheck = seg.preservedCarrier || seg.fo.needsScanSideCheck;
+        double normalWin = SPRAYTRAJ_NORMAL_WIN_DEG;
+        if(const char* e = std::getenv("SPRAYTRAJ_NORMAL_WIN")){
+            const double v = atof(e);
+            if(v > 1.0 && v <= 180.0) normalWin = v;
+        }
         if(seg.fo.needsScanSideCheck)
             fprintf(stderr, "[gun] 面%zu 单一扫描面近距射线命中有歧义，复核扫描侧候选行\n", si);
         {
@@ -8984,6 +9614,8 @@ static void spray_traj_core(
                 fprintf(stderr, "[skip] 面%zu 枪位验收未通过（按%s测得 +n=%.1fmm / -n=%.1fmm，负值表示量程内无命中），"
                                 "不布行（内点数 %zu）\n", si, ln ? "逐点法向" : "面法向",
                         seg.fo.freePlus, seg.fo.freeMinus, inl.size());
+                const double window = seg.fo.isInner == 1 ? SPRAYTRAJ_NORMAL_WIN_DEG : normalWin;
+                if(isBox && seg.fo.angZ > window) boxFaceOutsideWindow[si] = 1;
                 continue;
             }
             if(gv == GUN_SIDE_FLIP){
@@ -9011,14 +9643,10 @@ static void spray_traj_core(
         // 因为安全层会绕表面点把枪轴倾斜上去，喷距不变）。
         // 想只喷接近朝上的面再调小（如 60°）；**内壁不受这个窗口管**——箱体内壁法向本来就是
         // 水平，必须水平喷，一刀切到 60° 会把开口盒从 118 行砍到 22 行。
-        double normalWin = SPRAYTRAJ_NORMAL_WIN_DEG;
-        if(const char* e = std::getenv("SPRAYTRAJ_NORMAL_WIN")){
-            double v = atof(e);
-            if(v > 1.0 && v <= 180.0) normalWin = v;
-        }
         const bool isInnerWall = (seg.fo.isInner == 1);
         const double effWin = isInnerWall ? SPRAYTRAJ_NORMAL_WIN_DEG : normalWin;
         if(seg.fo.angZ > effWin){
+            if(isBox) boxFaceOutsideWindow[si] = 1;
             ++nDownSkip;
             fprintf(stderr, "[skip] 面%zu %s朝向 %.1f° > %.0f°，不喷（内点数 %zu）\n",
                     si, isInnerWall ? "内壁" : "外壁", seg.fo.angZ, effWin, inl.size());
@@ -9210,8 +9838,37 @@ static void spray_traj_core(
                     const Vec3 midN = norm(na+nb);
                     allPts.push_back({(ga.x+gb.x)*0.5, (ga.y+gb.y)*0.5, (ga.z+gb.z)*0.5,
                                       -midN.x,-midN.y,-midN.z,params->speed,0});
-                } else if(!meshRows && dg <= 3.0*L && nd > 0.5 && segClearOK(ga,gb) && !segCrossFace(ga,gb)){
+                } else if(!meshRows && (surf.cyl ? (dg <= 6.0*L) : (dg <= 3.0*L))
+                          && nd > 0.5 && segClearOK(ga,gb) && !segCrossFace(ga,gb)){
                     int np = std::max(2, (int)std::ceil(d/pstep));
+                    if(surf.cyl){
+                        // 圆柱面的换行：沿柱面走一条过渡弧（u / θ / r 各自线性），
+                        // 枪位始终落在半径 R+standoff 的柱面上 —— 画出来是规整的 U 形。
+                        // 直接 3D 直线插值会让枪位从管内斜穿（实测枪位半径 118→123 抖、
+                        // 行首尾各甩出 35mm 斜尾）。
+                        auto cylOf=[&](const Vec3& p, double& uu, double& th, double& rl){
+                            const Vec3 dd = p - surf.c0;
+                            uu = dot(dd, surf.cylAx);
+                            const Vec3 w = dd - surf.cylAx*uu;
+                            rl = len(w);
+                            th = std::atan2(dot(w, surf.cylR1), dot(w, surf.cylR0));
+                        };
+                        double uA,thA,rA,uB,thB,rB;
+                        cylOf(a,uA,thA,rA); cylOf(b,uB,thB,rB);
+                        const double dth = std::remainder(thB-thA, 6.283185307179586);
+                        // 步数按**过渡弧长**（枪位半径 r）算，不按面点距离：
+                        // 面点只差 12mm 弧，枪位在 R+standoff 上要走 60mm，
+                        // 用面点距离定步数会留下 20mm 的点距断点（seg_max=20）。
+                        const double arcLen = std::fabs(dth)*(0.5*(rA+rB) + params->standoff);
+                        np = std::max(2, (int)std::ceil(arcLen/pstep));
+                        for(int t=1;t<np;++t){
+                            double f=(double)t/(double)np;
+                            const double uu=uA+(uB-uA)*f, th=thA+dth*f, rl=rA+(rB-rA)*f;
+                            const Vec3 rad = surf.cylR0*std::cos(th) + surf.cylR1*std::sin(th);
+                            emitPt(surf.c0 + surf.cylAx*uu + rad*rl, rad, 1, 0);
+                        }
+                        return;
+                    }
                     for(int t=1;t<np;++t){
                         double f = (double)t/(double)np;
                         // 法向必须归一化：两端法向夹角大时线性插值的模长 <1，
@@ -10818,6 +11475,38 @@ static void spray_traj_core(
 
         if(needsCandidateCheck){
             const bool continuousRow = alignedZigzag || (seg.preservedCarrier && segs2.size() == 1);
+            // SPRAYTRAJ_ROW_PARTIAL=0 可回退到旧口径（候选行复核一处不过 → 整个面不出
+            // 轨迹）。默认按行丢：同一块背板实测 row=12/20/40/80 全灭、row=30/60/100
+            // 通过，纯粹是行位相位差异 —— 工艺行距不该充当可喷性开关。
+            const bool rowPartial = [](){
+                const char* e = std::getenv("SPRAYTRAJ_ROW_PARTIAL");
+                return !(e && std::atoi(e) == 0);
+            }();
+            // 按行级记录复核失败：旧口径一处不过 → 整个面 continue，
+            // 一行里有一段枪体进不去，就把同面其余几十行一起废掉。
+            std::vector<unsigned char> badRow(rowSamples.size(), 0);
+            size_t nBadRows = 0, firstBadAt = (size_t)-1;
+            // 轨迹点索引 → rowSamples 行号（-1 = 不在任何行内，如换行连接点/空移点）
+            std::vector<int> rowIdOf(traj2.size(), -1);
+            for(size_t r=0; r<rowSamples.size(); ++r)
+                for(size_t t=rowSamples[r].first; t<rowSamples[r].second && t<rowIdOf.size(); ++t)
+                    rowIdOf[t] = (int)r;
+            const bool hasRowIndex = std::any_of(rowIdOf.begin(), rowIdOf.end(),
+                                                 [](int v){ return v >= 0; });
+            // 复核失败的那一段若落在换行连接点上（行号 -1），取前后最近的行，
+            // 两行都算坏：连接段本身进不去，两侧的行就都出不来。
+            auto markBadNear = [&](size_t idx){
+                for(size_t j=idx+1; j-->0; )
+                    if(rowIdOf[j]>=0){
+                        if(!badRow[(size_t)rowIdOf[j]]){ badRow[(size_t)rowIdOf[j]]=1; ++nBadRows; }
+                        break;
+                    }
+                for(size_t j=idx; j<rowIdOf.size(); ++j)
+                    if(rowIdOf[j]>=0){
+                        if(!badRow[(size_t)rowIdOf[j]]){ badRow[(size_t)rowIdOf[j]]=1; ++nBadRows; }
+                        break;
+                    }
+            };
             auto position = [&](const T2& t)->Vec3{
                 const Vec2 q = rotInv(t.p);
                 return pl.c + u*q.x + v*q.y + pl.n*(params->standoff + t.lift);
@@ -10872,13 +11561,90 @@ static void spray_traj_core(
                 const size_t previous = startsSpan ? k : k-1;
                 const bool spraySegment = traj2[k].spray && traj2[previous].spray;
                 const double need = spraySegment ? gunClearEff : std::max(moveClear, gunClearEff);
-                if(!candidateSegmentClear(position(traj2[previous]), position(traj2[k]), need)) break;
+                if(!candidateSegmentClear(position(traj2[previous]), position(traj2[k]), need)){
+                    if(firstBadAt==(size_t)-1) firstBadAt=k;
+                    // 没有任何行索引（环形/环带模式）时仍走旧口径，避免"所有段落都不过
+                    // 却因为无行可丢而放行"。断口处的两个关枪点本身不在行内，由
+                    // markBadNear 取前后最近的行处理，不能因为它们是空移点就整面丢。
+                    if(!rowPartial || !hasRowIndex) break;
+                    markBadNear(previous);
+                    markBadNear(k);
+                    continue;
+                }
                 targetHit = targetHit || (spraySegment && hits[k]);
             }
             if(k < traj2.size() || !targetHit){
                 fprintf(stderr, "[skip] 面%zu 候选行复核未通过：%s（轨迹点 %zu）\n",
                         si, k < traj2.size() ? "枪位净空不足或穿面" : "未命中目标覆盖区", k);
                 continue;
+            }
+            if(nBadRows && nBadRows >= rowSamples.size()){
+                fprintf(stderr, "[skip] 面%zu 候选行复核未通过：全部 %zu 行均枪位净空不足或穿面\n",
+                        si, nBadRows);
+                continue;
+            }
+            if(nBadRows){
+                // 坏行必须"整行去掉 + 抬枪绕行接上"，不能只把 spray 置 0：
+                // 关枪空走仍是直线，会穿过枪体进不去的凹槽，最终轨迹复核
+                // （run_with_retry 里 usedCandidateCheck 之后那次）会整条判失败，
+                // 然后回退到 enableCandidateCheck=false，那一侧用"覆盖点 RMS"判
+                // 平面性，把载体 RMS 1.11mm 的真平面误杀 —— 背板 row=12 实测。
+                std::vector<T2> rebuilt;
+                std::vector<std::pair<size_t,size_t>> rows2;
+                rebuilt.reserve(traj2.size());
+                rows2.reserve(rowSamples.size());
+                bool routed = true;
+                size_t r = 0;
+                while(r < rowSamples.size()){
+                    if(!badRow[r]){
+                        const size_t nb = rebuilt.size();
+                        for(size_t t=rowSamples[r].first; t<rowSamples[r].second; ++t)
+                            rebuilt.push_back(traj2[t]);
+                        rows2.emplace_back(nb, rebuilt.size());
+                        ++r;
+                        continue;
+                    }
+                    size_t r2 = r;
+                    while(r2 < rowSamples.size() && badRow[r2]) ++r2;
+                    // 头/尾的坏行没有两侧可接：直接丢掉。
+                    if(rebuilt.empty() || r2 >= rowSamples.size()){ r = r2; continue; }
+                    const Vec2 from = rebuilt.back().p;
+                    const Vec2 to   = traj2[rowSamples[r2].first].p;
+                    const auto wps = rowAirRoute(from, to);
+                    if(wps.empty()){ routed = false; break; }
+                    for(const Vec3& p : wps){
+                        const Vec3 off = p - pl.c;
+                        const double x = dot(off,u), y = dot(off,v);
+                        rebuilt.push_back({{ca*x+sa*y, -sa*x+ca*y}, 0, dot(off,pl.n)-params->standoff, 0});
+                    }
+                    r = r2;
+                }
+                if(routed){
+                    traj2.swap(rebuilt);
+                    rowSamples.swap(rows2);
+                    // 索引已变（行数/点数都动了），旧的延迟连接点位置全部作废；
+                    // 绕行点本身就是关枪点，行间已经断开，不需要再拆 span。
+                    deferredRowLinks.clear();
+                    rowIdOf.assign(traj2.size(), -1);
+                    for(size_t q=0; q<rowSamples.size(); ++q)
+                        for(size_t t=rowSamples[q].first; t<rowSamples[q].second && t<rowIdOf.size(); ++t)
+                            rowIdOf[t] = (int)q;
+                    fprintf(stderr, "[gun] 面%zu 候选复核：%zu/%zu 行枪位净空不足或穿面（首处轨迹点 %zu），"
+                                    "已去掉这 %zu 行并抬枪绕行接上，面保留 %zu 行\n",
+                            si, nBadRows, nBadRows + rows2.size(), firstBadAt, nBadRows, rows2.size());
+                }else{
+                    // 绕行也规划不出来：退回"关枪保留路线"，让最终复核去判（可能整件回退）。
+                    size_t killed = 0;
+                    for(size_t q=0; q<rowSamples.size(); ++q){
+                        if(!badRow[q]) continue;
+                        for(size_t t=rowSamples[q].first; t<rowSamples[q].second; ++t){
+                            if(traj2[t].spray){ traj2[t].spray=0; ++killed; }
+                        }
+                    }
+                    fprintf(stderr, "[gun] 面%zu 候选复核：%zu/%zu 行枪位净空不足或穿面（首处轨迹点 %zu），"
+                                    "绕行无解，已关掉这 %zu 行（%zu 点）、面保留\n",
+                            si, nBadRows, rowSamples.size(), firstBadAt, nBadRows, killed);
+                }
             }
             // 连续蛇形不再因为零星 blocked 点整面拒绝：只要关枪量不到“一整行”，
             // 就按普通路径就地关枪、面保留。旧口径 1 个点就 continue，配合上面
@@ -11147,6 +11913,10 @@ static void spray_traj_core(
         for(size_t i=0; i<planeSeg.size(); ++i){
             const size_t si = (size_t)planeSeg[i];
             if(!planeFilled[si] || boxFacePlanned[si]) continue;
+            if(boxFaceOutsideWindow[si]){
+                fprintf(stderr, "[盒体] 面%zu（分割面%zu）超出可喷角度窗口，已排除\n", i, si);
+                continue;
+            }
             err = "盒面需重规划：面 " + std::to_string(i) + " 尚无通过复核的喷涂行";
             fprintf(stderr, "[重规划] %s（分割面%zu）\n", err.c_str(), si);
             failure = TrajectoryFailure::BoxReplan;
@@ -11162,11 +11932,27 @@ static void spray_traj_core(
     // 180°），真机上等于原地猛拧手腕。空移是关枪过渡，姿态应在安全高度上空慢慢转。
     // 返回值：0=可行，1=退出腿不可行，2=进入腿不可行，3=安全面上横移不可行。
     // nFixOut 只在真正落盘时累加，预估代价时传 nullptr。
+    std::array<double,6> boxOutside{};
+    if(isBox){
+        for(int axis=0; axis<3; ++axis){
+            double lo = std::numeric_limits<double>::infinity(), hi = -lo;
+            for(const auto& p : P){
+                const double coord = dot(p, box.axes[axis]);
+                lo = std::min(lo, coord);
+                hi = std::max(hi, coord);
+            }
+            const double pad = std::max(moveClear, gunClearEff) + kReconGap;
+            boxOutside[2*axis] = std::min(lo, box.lo[axis])-pad;
+            boxOutside[2*axis+1] = std::max(hi, box.hi[axis])+pad;
+        }
+    }
     struct TransitionLeg {
         Vec3 waypoint;
         bool ready = false;
         bool straight = false;
         bool feasible = true;
+        bool outsideReady = false;
+        std::array<char,6> outsideReachable{};
     };
     auto buildTrans = [&](const Vec3& pEnd, const Vec3& nEnd,
                           const Vec3& pStart, const Vec3& nStart,
@@ -11238,19 +12024,63 @@ static void spray_traj_core(
         if(isBox){
             if(!exit.ready){ findBoxLeg(pEnd, nEnd, exit); exit.ready = true; }
             if(!entry.ready){ findBoxLeg(pStart, nStart, entry); entry.ready = true; }
-            if(!exit.feasible) return 1;
-            if(!entry.feasible) return 2;
             const Vec3 exitTop = liftTo(exit.waypoint, sSafe);
             const Vec3 entryTop = liftTo(entry.waypoint, sSafe);
-            if(!legOK(exitTop, entryTop)) return 3;
-            if(!exit.straight) pushMove(exit.waypoint, nEnd);
-            pushMove(exitTop, nEnd);
-            pushMove(entryTop, nStart);
-            if(!entry.straight){
-                pushMove(entry.waypoint, nStart);
-                if(nFixOut) ++(*nFixOut);
+            if(exit.feasible && entry.feasible && legOK(exitTop, entryTop)){
+                if(!exit.straight) pushMove(exit.waypoint, nEnd);
+                pushMove(exitTop, nEnd);
+                pushMove(entryTop, nStart);
+                if(!entry.straight){
+                    pushMove(entry.waypoint, nStart);
+                    if(nFixOut) ++(*nFixOut);
+                }
+                return 0;
             }
-            return 0;
+
+            // 当默认抬枪方向穿壁时，试沿各盒轴出腔，再沿盒外包络转到另一侧。
+            auto onSide = [&](const Vec3& point, int side){
+                const Vec3& axis = box.axes[side/2];
+                return point + axis*(boxOutside[side]-dot(point, axis));
+            };
+            auto checkOutsideReach = [&](const Vec3& point, TransitionLeg& leg){
+                if(leg.outsideReady) return;
+                for(int side=0; side<6; ++side)
+                    leg.outsideReachable[side] = legOK(point, onSide(point, side));
+                leg.outsideReady = true;
+            };
+            checkOutsideReach(pEnd, exit);
+            checkOutsideReach(pStart, entry);
+            double bestLength = std::numeric_limits<double>::infinity();
+            auto tryOutside = [&](int a, int b, int bridgeSide){
+                const Vec3 from = onSide(pEnd, a);
+                const Vec3 to = onSide(pStart, b);
+                const Vec3 acrossFrom = onSide(from, bridgeSide);
+                const Vec3 acrossTo = onSide(to, bridgeSide);
+                const double length = len(pEnd-from) + len(from-acrossFrom) +
+                                      len(acrossFrom-acrossTo) + len(acrossTo-to) + len(to-pStart);
+                if(length>=bestLength || !legOK(from, acrossFrom) ||
+                   !legOK(acrossFrom, acrossTo) || !legOK(acrossTo, to)) return;
+                bestLength = length;
+                out.clear();
+                pushMove(from, nEnd);
+                if(len(from-acrossFrom)>1e-6) pushMove(acrossFrom, nEnd);
+                if(len(to-acrossTo)>1e-6) pushMove(acrossTo, nStart);
+                pushMove(to, nStart);
+            };
+            for(int a=0; a<6; ++a){
+                if(!exit.outsideReachable[a]) continue;
+                for(int b=0; b<6; ++b){
+                    if(!entry.outsideReachable[b]) continue;
+                    if(a==b || a/2!=b/2) tryOutside(a, b, b);
+                    else for(int side=0; side<6; ++side)
+                        if(side/2!=a/2) tryOutside(a, b, side);
+                }
+            }
+            if(!out.empty()){
+                if(nFixOut) ++(*nFixOut);
+                return 0;
+            }
+            return !exit.feasible ? 1 : (!entry.feasible ? 2 : 3);
         }
         // 抬升路线的退出腿和进入腿各自只依赖一端。相同方向状态的候选换面复用完整搜索结果。
         if(!exit.ready){
