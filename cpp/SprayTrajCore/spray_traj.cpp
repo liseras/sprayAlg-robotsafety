@@ -7815,6 +7815,7 @@ static void spray_traj_core(
         back.fo.side = (back.fo.angZ < 87.0) ? 1 : (back.fo.angZ > 93.0 ? -1 : 0);
         back.fo.isInner = (s.fo.isInner > 0) ? 0 : 1;
         back.fo.src = 5;
+        back.fo.needsScanSideCheck = false;   // 合成背面不继承"单面自撞"复核标记
         std::swap(back.fo.freePlus, back.fo.freeMinus);
         back.layerCnt = 1;
         back.layerThick = shT;
@@ -9578,9 +9579,15 @@ static void spray_traj_core(
         //   站得住 → 按当前法向布行；
         //   站不住但反侧站得住（且没超窗口）→ 翻过来；
         //   快检未过 → 可信平面进入候选行复核，其余面拒喷。
-        if(seg.fo.needsScanSideCheck &&
-           (!enableCandidateCheck || segs.size() != 1 || seg.layerCnt > 1 || params->shellThick > 0.0)){
+        // 候选行复核的可用条件只看复核本身：薄壳双面默认恒开（会额外补一张背面，
+        // 使 segs.size() 恒 ≥2）、shellThick 默认 4mm 恒 >0，这两个 "条件" 若留在
+        // 这里等于把所有单一浅翘扫描面永久拒喷（实测 cloud-export5 偏转 1.5mm 自撞
+        // 的点云被静默丢 2 面，还误报成"超出可喷角度窗口"）。
+        if(seg.fo.needsScanSideCheck && (!enableCandidateCheck || seg.layerCnt > 1)){
             ++nDownSkip;
+            fprintf(stderr, "[skip] 面%zu 单一扫描面需复核候选行但候选复核不可用"
+                            "（enableCandidateCheck=%d layerCnt=%d），跳过（内点数 %zu）\n",
+                    si, (int)enableCandidateCheck, seg.layerCnt, inl.size());
             continue;
         }
         bool needsCandidateCheck = seg.preservedCarrier || seg.fo.needsScanSideCheck;
