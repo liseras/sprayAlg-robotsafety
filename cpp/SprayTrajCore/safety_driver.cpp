@@ -339,10 +339,6 @@ const char* violText(unsigned int v, std::string& buf) {
             buf += nm;
         }
     }
-    if (v & RS_VIOL_AIM_MISS) {
-        if (!buf.empty()) buf += "|";
-        buf += robot_safety_rule_name(RS_VIOL_AIM_MISS);
-    }
     return buf.c_str();
 }
 
@@ -377,7 +373,7 @@ int main(int argc, char** argv) {
         printf("      -standoff -safety -hardclr -search -tool -tilt -tiltmax -rate -sprayang\n");
         printf("      -hardclr <mm>  绝对安全距离/回退硬下限（默认 2；0=只要不穿透）\n");
         printf("      -threads <n>  -stride <n>  -voxel <mm>  -azmode <0|1>  -base <x y z rx ry rz>\n");
-        printf("      -model <VS-087|CGXi-G20>  运动学和碰撞模型，默认 VS-087\n");
+        printf("      -model <VS-087|CGXi-G20|CGXi-G9|CGXi-G9-bent>  运动学和碰撞模型，默认 VS-087\n");
         printf("      -up <+X|-X|+Y|-Y|+Z|-Z | x y z>  点云系重力向上方向（默认 +Z=旧口径）。\n");
         printf("          点云是相机系时必须改：相机 +Z 是光轴不是重力，倾角『朝上』会判错方向。\n");
         printf("      -reach <0|1>   1=要求可达（完整口径，默认）；0=只查几何（不解 IK / 不查连杆自碰撞）\n");
@@ -385,6 +381,10 @@ int main(int argc, char** argv) {
         printf("      -tiltmode <0|1> 1=倾角逐点连续（tilt=系数×δ/90，δ=法向与重力向上夹角，系数见 -tilt）；\n");
         printf("                      0=面级常量（默认：一个面组锁一个倾角）\n");
         printf("      -tiltj5 <0|1>  1=逐点解析救 J5（倾角+方位由前臂方向反推，姿态逐点可变）；优先于 -tiltmode\n");
+        printf("      -tiltref <auto|x|-x|y|-y|up|part>  倾角基准轴（决定 α 与 tilt=系数×α/90）：\n");
+        printf("                      auto=基座 ±X（历史口径，前提是工件在基座 +X 前方，DENSO 布置）\n");
+        printf("                      part=基座→工件（点云质心在基座系的水平投影，推荐现场用）\n");
+        printf("                      up=重力向上；x/-x/y/-y=强制某根基座轴。缺基座位姿时只有 up 有效\n");
         printf("      -geometry-first <0|1>  保留喷涂 TCP，先规划枪轴，按 -reach 对最终位姿做运动学检查\n");
         printf("      -reach-assist <0|1>  在已知基座上，固定 TCP 并搜索枪轴方位，尝试修正不可达枪姿\n");
         printf("      -shape-shift <0|1>   允许整条 TCP 轨迹平移或等比缩放，并复核喷枪瞄准和机器人运动学\n");
@@ -410,6 +410,8 @@ int main(int argc, char** argv) {
             const char* name = argv[++i];
             if (!strcmp(name, "VS-087")) model = RS_MODEL_VS087;
             else if (!strcmp(name, "CGXi-G20") || !strcmp(name, "G20")) model = RS_MODEL_CGXI_G20;
+            else if (!strcmp(name, "CGXi-G9") || !strcmp(name, "G9") || !strcmp(name, "R9-155S2-W")) model = RS_MODEL_CGXI_G9;
+            else if (!strcmp(name, "CGXi-G9-bent") || !strcmp(name, "G9-bent")) model = RS_MODEL_CGXI_G9_BENT;
             else { printf("未知机型: %s\n", name); return 2; }
         }
         else if (!strcmp(argv[i], "-standoff") && i + 1 < argc) p.standoff = atof(argv[++i]);
@@ -467,7 +469,34 @@ int main(int argc, char** argv) {
             if (atoi(argv[++i]) != 0) p.fastPose |= RS_POSE_TILT_J5;
             else                     p.fastPose &= ~RS_POSE_TILT_J5;
         }
+        else if ((!strcmp(argv[i], "-tiltref") || !strcmp(argv[i], "-tiltbase")) && i + 1 < argc) {
+            // 倾角基准轴：决定 α（法向与基准的夹角），进而决定 tilt = 系数×α/90。
+            // 老默认是"基座 ±X"，前提是工件挂在基座 +X 前方（DENSO 工位布置）。
+            // 换机型/换安装方位后该前提不成立，必须能显式指定。
+            const char* v = argv[++i];
+            if      (!strcmp(v, "auto")) p.tiltRefMode = 0;
+            else if (!strcmp(v, "x")  || !strcmp(v, "+x")) p.tiltRefMode = 1;
+            else if (!strcmp(v, "-x") || !strcmp(v, "nx")) p.tiltRefMode = 2;
+            else if (!strcmp(v, "y")  || !strcmp(v, "+y")) p.tiltRefMode = 3;
+            else if (!strcmp(v, "-y") || !strcmp(v, "ny")) p.tiltRefMode = 4;
+            else if (!strcmp(v, "up") || !strcmp(v, "gravity")) p.tiltRefMode = 5;
+            else if (!strcmp(v, "part") || !strcmp(v, "base2part")) p.tiltRefMode = 6;
+            else { printf("未知倾角基准: %s（可选 auto|x|-x|y|-y|up|part）\n", v); return 2; }
+        }
         else if (!strcmp(argv[i], "-base") && i + 6 < argc) {
+            // 防呆：`-base "0 0 0 0 0 0"` 用引号包成一个参数时，后面 6 个 token 会变成
+            // 后续的开关名（-model/-up/...），atof 全给 0，且把这些开关**吃掉**——
+            // 表现为"机型回落到 VS-087、可达 0%"，非常难查。这里直接报错退出。
+            bool num6 = true;
+            for (int k = 1; k <= 6; ++k) {
+                const char c0 = argv[i + k][0];
+                if (!(c0 == '+' || c0 == '-' || c0 == '.' || (c0 >= '0' && c0 <= '9'))) { num6 = false; break; }
+            }
+            if (!num6) {
+                printf("-base 需要 6 个**分开的**数字（x y z rx ry rz，后三个为度）："
+                       "不要用引号包成一个参数，否则后续开关会被吞掉。\n");
+                return 2;
+            }
             double x = atof(argv[i + 1]), y = atof(argv[i + 2]), z = atof(argv[i + 3]);
             double rx = atof(argv[i + 4]) * 3.14159265358979323846 / 180.0;
             double ry = atof(argv[i + 5]) * 3.14159265358979323846 / 180.0;
@@ -534,6 +563,7 @@ int main(int argc, char** argv) {
         printf("点云读取失败: %s (%s)\n", cloud.error.c_str(), cloudPath);
         return 2;
     }
+    if (model == RS_MODEL_CGXI_G9_BENT) p.toolLen = RS_G9_TCP2_BARREL_MM;
     if (!quiet) {
         printf("轨迹 %d 点 · 点云 %d 点\n", (int)traj.pts.size(), cloud.n);
         printf("参数: standoff=%.1f safety=%.1f hardClearance=%.1f search=%.1f tool=%.1f tilt=%.1f/%.1f rate=%.1f sprayAngle<=%.1f\n",
@@ -541,6 +571,13 @@ int main(int argc, char** argv) {
                p.tiltRateDeg, p.maxSprayAngleDeg);
         if (p.fastPose & RS_POSE_GEOMETRY_FIRST)
             printf("姿态规划: 几何优先，运动学仅复核已确定的位姿\n");
+        {
+            static const char* kRefName[] = {
+                "自动(基座 ±X，历史口径)", "基座 +X", "基座 −X", "基座 +Y", "基座 −Y",
+                "重力向上", "基座→工件(质心水平投影)" };
+            printf("倾角基准: %s（tiltRefMode=%d；决定 α，进而决定 tilt=系数×α/90）\n",
+                   kRefName[p.tiltRefMode], p.tiltRefMode);
+        }
         printf("口径: reach=%d（1=几何+运动学；0=仅几何，不解 IK）· 姿态=%s · 倾角=%s\n",
                p.requireReach,
                (p.fastPose & RS_POSE_FAST) ? "单次逆解" : "搜索",
@@ -550,7 +587,9 @@ int main(int argc, char** argv) {
                                                      : "面级常量"));
     }
 
-    if (!quiet) printf("机型: %s\n", model == RS_MODEL_CGXI_G20 ? "CGXi-G20" : "VS-087");
+    if (!quiet) printf("机型: %s\n", model == RS_MODEL_CGXI_G20 ? "CGXi-G20" :
+                                       model == RS_MODEL_CGXI_G9_BENT ? "CGXi-G9-bent (TCP_2)" :
+                                      model == RS_MODEL_CGXI_G9 ? "CGXi-G9" : "VS-087");
     RobotSafetyResult r = robot_safety_check_up_model(traj.pts.data(), (int)traj.pts.size(),
         cloud.xyz.data(), cloud.n, hasBase ? basePose : nullptr, &p, hasUp ? up : nullptr, model);
     if (r.error) {
@@ -663,9 +702,6 @@ int main(int argc, char** argv) {
             printf("  %-15s %7d  [P%d]\n", nm ? nm : "?", r.byRule[b], lv);
         }
     }
-    acc[1] += r.aimMissPoints;
-    if (r.aimMissPoints > 0 && !quiet)
-        printf("  %-15s %7d  [P1]\n", robot_safety_rule_name(RS_VIOL_AIM_MISS), r.aimMissPoints);
     int pts[3] = {0, 0, 0};      // 按点去重：该点取命中的最高等级
     // 同时按「喷涂点 / 空移点」拆开数。空移段现在按点距铺满（每 4mm 一个 spray=0 点），
     // 于是它也被逐点判 IK/碰撞 —— 以前空移段只有几个拐点，这一层几乎等于没查。
@@ -676,7 +712,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < r.count; ++i) {
         unsigned int v = r.points[i].violation;
         if (!v) continue;
-        int lv = (v & RS_VIOL_AIM_MISS) ? 1 : 2;
+        int lv = 2;
         for (int b = 0; b < RS_VIOL_COUNT; ++b) {
             if ((v & (1u << b)) && kLevel[b] < lv) lv = kLevel[b];
         }

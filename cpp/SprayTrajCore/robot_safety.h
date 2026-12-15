@@ -97,6 +97,25 @@ typedef struct RobotSafetyParams {
     // 只有基座位姿已知（手眼 / 恒等 / 手动）时才生效 —— 自动假设的基座是猜的，
     // 拿它的 X 轴当倾角方向等于把猜测当标定。竖直侧壁等非法向∥up 的面仍按"向上"扳。
     double tiltSideX;
+    // 倾角基准轴（也就是"枪该朝哪算正对"的那根轴）。决定 tilt = tiltNonUpDeg × α/90 里的 α。
+    //
+    // 为什么必须可配：老的默认是写死"基座 ±X"，前提是**工件挂在基座 +X 前方**——那是
+    // DENSO 工位的布置习惯。换机型（CGXi-G20/G9）、换安装方位、或机器人侧对工件之后，
+    // 这个前提不成立，±X 与真实"基座→工件"可差 40~80°，于是每个面的 α 都被整体偏掉，
+    // 倾角要么一律顶到上限、要么被 α>134° 的归零规则吃掉。实测同一份轨迹：基准 +X 时
+    // 需倾斜 903 点/均值 34.9°，基准取"基座→工件"时结果完全不同 —— 基准轴是倾角结果的
+    // 第一变量，比 tiltNonUpDeg 影响还大，所以它必须能被显式指定并写进日志。
+    //
+    // 取值：
+    //   0 = 自动（默认，历史口径）：基座 ±X，符号按喷涂点主法向自动选（与旧版逐字节一致）
+    //   1 = 基座 +X      2 = 基座 −X
+    //   3 = 基座 +Y      4 = 基座 −Y
+    //   5 = 重力向上（= upCloud，等价于没有基座位姿时的旧退化路径）
+    //   6 = 基座→工件：取点云质心在基座系的水平投影方向（自动适配摆放，推荐现场用）
+    //     水平距 < 1 mm（工件几乎在基座正上方）时退回 0 的 ±X 规则。
+    // 基座位姿未知（basePose16 = null）时只有 5 生效，其余一律退回重力向上——
+    // 自动假设的基座是猜的，拿它的 X/Y 当标定等于把猜测当测量。
+    int    tiltRefMode;
 } RobotSafetyParams;
 #define RS_POSE_FAST        (1 << 0)   // 单次逆解
 #define RS_POSE_TILT_PERP   (1 << 1)   // 倾角逐点连续（取消面级常量）
@@ -149,6 +168,8 @@ typedef struct RobotSafetyParams {
 #define RS_POSE_REACH_ASSIST (1 << 4)
 // 允许在原工件坐标上平移、等比缩放 TCP 轨迹并重新定向，保留路径形状。
 #define RS_POSE_SHAPE_SHIFT (1 << 5)
+// 几何优先下复核输入的规划枪轴，保留规划层已给出的倾角与落点。
+#define RS_POSE_USE_PLANNED_AXIS (1 << 6)
 // 注意：requireReach 占用的就是原来那个没用上的 `maxCloudPoints` 保留槽位，
 // fastPose 占的是结构体尾部原本的 4 字节对齐填充，所以 sizeof(RobotSafetyParams) 仍是 152、
 // ABI 不变，旧调用方（不碰这两个字段）拿到的仍是 default_params 给的 1/0 —— 行为与以前逐字节一致。
@@ -165,8 +186,8 @@ typedef struct RobotSafetyParams {
 #define RS_VIOL_LINK_HIT       (1u << 8)   // P0 连杆/关节/底座撞点云（不含枪体）
 #define RS_VIOL_TOOL_HIT       (1u << 9)   // P0 枪体/细管/喷嘴撞点云
 #define RS_VIOL_STEP_JUMP      (1u << 10)  // P2 相邻点 TCP 直线步长过大（跨行/跨换段也查）
-#define RS_VIOL_AIM_MISS       (1u << 11)  // P1 枪轴在名义喷距窗口内缺少点云支撑
-#define RS_VIOL_COUNT          11          // byRule 的 ABI 固定，AIM_MISS 单独计数
+#define RS_VIOL_AIM_MISS       (1u << 11)  // 内部候选用的点云落点标记，输出时清除
+#define RS_VIOL_COUNT          11          // byRule 的 ABI 固定
 
 // TILT_JUMP 与 STEP_JUMP 的分工（两个都报过，别合并）：
 //   TILT_JUMP 看**姿态**——相邻枪轴夹角超 tiltRate 的 3 倍（最低 10°）。用 3D 夹角而不是
@@ -252,7 +273,7 @@ typedef struct RobotSafetyResult {
     int    azStanceRows;     // 其中**实际生效**地改用「站位侧」的笔画数（被逐点回退的不算）
 
     int    l0Issues;         // L0 输入层自检问题数（吊臂余量 / 反推喷距不一致），非 0 时结论不可信
-    int    aimMissPoints;   // AIM_MISS 点数，使用原有的 4 字节对齐填充
+    int    aimMissPoints;   // ABI 兼容字段，返回 0
     double standoffMedianMm; // 沿枪轴反推的喷距中位数（<0 = 未测到）
 
     const char* error;       // UTF-8 失败原因（成功为 NULL）
@@ -313,6 +334,9 @@ SPRAYTRAJ_API RobotSafetyResult robot_safety_check_up(
 #define RS_MODEL_VS087 0
 #define RS_MODEL_CGXI_G20 1
 #define RS_MODEL_CGXI_G20_BENT 2
+#define RS_MODEL_CGXI_G9 3
+#define RS_MODEL_CGXI_G9_BENT 4
+#define RS_G9_TCP2_BARREL_MM 416.789
 SPRAYTRAJ_API RobotSafetyResult robot_safety_check_up_model(
     const SprayTrajPoint* pts, int n,
     const double* cloudXyz, int cloudCount,

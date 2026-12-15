@@ -15,6 +15,15 @@ namespace SprayTrajViewer
 {
     public partial class MainWindow : Window
     {
+        // 单位基座位姿（T_base_in_cloud）：未启用手眼、无需派生 aim 时的兜底。
+        private static readonly double[] s_identityPose =
+        {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            0, 0, 0, 1,
+        };
+
         private List<(double x, double y, double z)> _cloud = new();
         private string? _currentFile;
         // 最近一次分割出的所有重建平面（含法向/质心/局部基/包围盒），用于"显示重建平面"
@@ -95,7 +104,7 @@ namespace SprayTrajViewer
             // 相机钻到工件内部时顶回表面。详见「视野：自动取景 / 复位」那段。
             Viewport.CameraChanged += (_, _) => OnCameraChanged();
             // ABI 自检：与 C++ `spray_safety.exe --abi` 打印的 sizeof 对齐
-            // （Plane=18664 Point=64 Result=298744 Params=168；SafetyParams=160 SafetyPoint=224 SafetyResult=304）
+            // （Plane=18664 Point=64 Result=298744 Params=168；SafetyParams=168 SafetyPoint=224 SafetyResult=304）
             try
             {
                 App.Log("ABI", null,
@@ -107,7 +116,8 @@ namespace SprayTrajViewer
                     $"SafetyPoint={Marshal.SizeOf<RobotSafetyPoint>()} " +
                     $"SafetyResult={Marshal.SizeOf<RobotSafetyResult>()} " +
                     $"safety@{Marshal.OffsetOf<RobotSafetyParams>(nameof(RobotSafetyParams.safety))} " +
-                    $"hardClearance@{Marshal.OffsetOf<RobotSafetyParams>(nameof(RobotSafetyParams.hardClearance))}");
+                    $"hardClearance@{Marshal.OffsetOf<RobotSafetyParams>(nameof(RobotSafetyParams.hardClearance))} " +
+                    $"tiltRefMode@{Marshal.OffsetOf<RobotSafetyParams>(nameof(RobotSafetyParams.tiltRefMode))}");
             }
             catch (Exception ex) { App.Log("ABI/FAIL", ex); }
             Loaded += (_, _) =>
@@ -323,6 +333,7 @@ namespace SprayTrajViewer
             // 参数（只覆盖显式传入的项，其余保持界面默认值）
             if (o.TryGetValue("ply", out var ply)) TxtPath.Text = ply;
             if (o.TryGetValue("row", out var v)) TxtRowSpacing.Text = v;
+            if (o.TryGetValue("plan-tilt", out v)) TxtPlanningTilt.Text = v;
             if (o.TryGetValue("pt", out v)) TxtPointSpacing.Text = v;
             if (o.TryGetValue("voxel", out v)) TxtVoxel.Text = v;
             if (o.TryGetValue("g20-roll", out v)) TxtG20Roll.Text = v;
@@ -331,6 +342,9 @@ namespace SprayTrajViewer
                 if (string.Equals(v, "VS-087", StringComparison.OrdinalIgnoreCase)) CmbSafetyModel.SelectedIndex = 0;
                 else if (string.Equals(v, "CGXi-G20", StringComparison.OrdinalIgnoreCase) ||
                          string.Equals(v, "G20", StringComparison.OrdinalIgnoreCase)) CmbSafetyModel.SelectedIndex = 1;
+                else if (string.Equals(v, "CGXi-G9", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(v, "G9", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(v, "R9-155S2-W", StringComparison.OrdinalIgnoreCase)) CmbSafetyModel.SelectedIndex = 2;
                 else
                 {
                     TxtHint.Text = $"未知机器人机型 {v}";
@@ -374,6 +388,7 @@ namespace SprayTrajViewer
             if (o.TryGetValue("reach-assist", out v)) ChkReachAssist.IsChecked = v != "0";
             if (o.TryGetValue("shape-shift", out v)) ChkShapeShift.IsChecked = v != "0";
             if (o.TryGetValue("g20-bent", out v)) ChkG20Bent.IsChecked = v != "0";
+            if (o.TryGetValue("g9-bent", out v)) ChkG9Bent.IsChecked = v != "0";
             // --tiltk 60：倾角系数（δ=90° 侧壁时给多少度）。不传 = 库默认 60，等价 spray_safety -tilt。
             // 做"系数扫一遍"的 A/B 时用它，不必改代码重编。
             if (o.TryGetValue("tiltk", out v) &&
@@ -457,10 +472,12 @@ namespace SprayTrajViewer
                 {
                     case "+X": case "X": CmbLiftDir.SelectedIndex = 0; break;
                     case "-X": CmbLiftDir.SelectedIndex = 1; break;
-                    case "UP": case "+Y": case "Y": CmbLiftDir.SelectedIndex = 2; break;
-                    case "DOWN": case "-Y": CmbLiftDir.SelectedIndex = 3; break;
+                    case "+Y": case "Y": CmbLiftDir.SelectedIndex = 2; break;
+                    case "-Y": CmbLiftDir.SelectedIndex = 3; break;
+                    case "UP": CmbLiftDir.SelectedIndex = 4; break;
+                    case "DOWN": CmbLiftDir.SelectedIndex = 5; break;
                     case "CUSTOM":
-                        CmbLiftDir.SelectedIndex = 4;
+                        CmbLiftDir.SelectedIndex = 6;
                         if (o.TryGetValue("liftxyz", out var lxyz))
                         {
                             var t = lxyz.Split(new[] { ',', ' ' }, StringSplitOptions.RemoveEmptyEntries);
@@ -556,6 +573,8 @@ namespace SprayTrajViewer
                     _suppressAutoSafety = false;
 
                     if (o.TryGetValue("view", out var vm)) ApplyViewPreset(vm);
+                    if (o.TryGetValue("face-preview", out var faceArg) && int.TryParse(faceArg, out int faceNumber))
+                        GridFaces.SelectedItem = GridFaces.Items.OfType<FaceRow>().FirstOrDefault(row => row.Face == faceNumber);
 
                     bool wantShot = o.ContainsKey("shot") || o.ContainsKey("shot-win");
                     if (wantShot)
@@ -1256,13 +1275,27 @@ namespace SprayTrajViewer
             VerifyPosePair(basePoseOut, exportOut);
         }
 
-        RobotSafetyModel SelectedSafetyModel => CmbSafetyModel?.SelectedIndex == 1
-            ? RobotSafetyModel.CgxiG20 : RobotSafetyModel.Vs087;
+        RobotSafetyModel SelectedSafetyModel => CmbSafetyModel?.SelectedIndex switch
+        {
+            1 => RobotSafetyModel.CgxiG20,
+            2 => RobotSafetyModel.CgxiG9,
+            _ => RobotSafetyModel.Vs087,
+        };
 
         static string SafetyModelId(RobotSafetyModel model) =>
-            model == RobotSafetyModel.CgxiG20 ? "CGXi-G20" : "VS-087";
+            model switch
+            {
+                RobotSafetyModel.CgxiG20 => "CGXi-G20",
+                RobotSafetyModel.CgxiG9 or RobotSafetyModel.CgxiG9Bent => "CGXi-G9",
+                _ => "VS-087",
+            };
 
-        double RobotReachMm => SelectedSafetyModel == RobotSafetyModel.CgxiG20 ? 1800.0 : 905.0;
+        double RobotReachMm => SelectedSafetyModel switch
+        {
+            RobotSafetyModel.CgxiG20 => 1800.0,
+            RobotSafetyModel.CgxiG9 => 1500.0,
+            _ => 905.0,
+        };
 
         /// <summary>
         /// 步骤 1：手眼变换后的基座系包围盒。
@@ -1475,6 +1508,7 @@ namespace SprayTrajViewer
             if (_lastTraj.Count == 0 && _safetyPts.Length == 0 && _planes.Count == 0) return;
 
             _lastTraj.Clear();
+            _trajectoryFaceIds = Array.Empty<int>();
             _safetyPts = Array.Empty<RobotSafetyPoint>();
 
             foreach (var t in _trajVisuals) Viewport.Children.Remove(t);
@@ -1558,6 +1592,21 @@ namespace SprayTrajViewer
                 return;
             }
 
+            double planningTiltK = ParseDouble(TxtPlanningTilt.Text, double.NaN);
+            if (!double.IsFinite(planningTiltK) || planningTiltK < 0 || planningTiltK >= 90)
+            {
+                ReportGenerationFailure("规划倾角系数 K 须大于等于 0、小于 90。");
+                return;
+            }
+            double[]? basePose = planningTiltK > 0 ? BuildBasePose() : null;
+            // 倾角基准轴统一由界面下拉 CmbTiltRef 决定（与安全评估同一个参数），
+            // 不再在生成侧写死「朝基座 −Y」。下拉默认项 = 基座 −Y，与历史行为一致。
+            string tiltRefDetail = "";
+            double[]? aim = basePose == null ? null : BuildTiltRefVector(basePose, out tiltRefDetail);
+            string planningTiltInfo = planningTiltK == 0 ? "关闭"
+                : aim == null ? "待设置基座朝向"
+                : $"{tiltRefDetail}，K={planningTiltK:G}";
+
             InvalidateTrajectory("正在重新生成轨迹");
 
             _exportPointSpacingMm = ReadPointSpacing();
@@ -1567,7 +1616,7 @@ namespace SprayTrajViewer
                 pointSpacing   = Math.Min(_exportPointSpacingMm, PlanningPointSpacingMm),
                 standoff       = ParseDouble(TxtStandoff.Text, 100),
                 speed          = ParseDouble(TxtSpeed.Text, 200),
-                turnRadiusFactor = ParseDouble(TxtTurnFactor.Text, 0.5),
+                turnRadiusFactor = ParseDouble(TxtTurnFactor.Text, 0),
                 flatnessTol    = ParseDouble(TxtFlatness.Text, 40),
                 minFaceWidth   = ParseDouble(TxtMinFaceWidth.Text, 18),
                 curvatureTol   = ParseDouble(TxtCurvature.Text, 5),
@@ -1635,9 +1684,15 @@ namespace SprayTrajViewer
             // 处理（入口把 −Z 旋到 +Z 算，出口再转回来），这里不再设 SPRAYTRAJ_UP。
             // 注意与上面的「重力向上」区分：那个只喂安全层（倾角/碰撞），与轨迹定向无关。
             App.Log("GEN", null, "可喷侧方向 up=-Z（相机系恒定）");
+            App.Log("GEN", null, $"平面规划倾角 {planningTiltInfo}");
             try
             {
-                res = Native.spray_traj_generate(xyz, _cloud.Count, ref p);
+                // 统一规划入口：与 SprayVisionSimple 调同一个 DLL 函数。
+                // basePose + 基准模式 + 倾角一并传入，aim 由 DLL 内部派生（与 C# 显示用 aim 同源同规则），
+                // 可喷侧在 DLL 内固定为相机系 −Z。这样两边同一输入必得逐点一致的轨迹。
+                int aimMode = Math.Clamp(CmbTiltRef.SelectedIndex, 0, 6);
+                res = Native.spray_traj_plan_once_ret(
+                    xyz, _cloud.Count, ref p, basePose ?? s_identityPose, aimMode, planningTiltK);
                 swGen.Stop();
                 App.Log("GEN", null, $"算法耗时 {swGen.ElapsedMilliseconds} ms（{_cloud.Count} 点）");
             }
@@ -1663,11 +1718,21 @@ namespace SprayTrajViewer
             // 读取轨迹点
             GridFaces.SelectedIndex = -1;
             _facePreviewStandoff = p.standoff;
+            _facePreviewAim = aim == null ? null : new Vector3D(aim[0], aim[1], aim[2]);
             var traj = new List<SprayTrajPoint>();
             for (int i = 0; i < res.count; i++)
             {
                 IntPtr ptr = IntPtr.Add(res.points, i * Marshal.SizeOf<SprayTrajPoint>());
                 traj.Add(Marshal.PtrToStructure<SprayTrajPoint>(ptr));
+            }
+            try
+            {
+                _trajectoryFaceIds = new int[res.count];
+                Native.spray_traj_copy_face_ids(ref res, _trajectoryFaceIds);
+            }
+            catch (EntryPointNotFoundException)
+            {
+                _trajectoryFaceIds = Array.Empty<int>();
             }
 
             RenderTrajectory(traj);
@@ -1711,6 +1776,7 @@ namespace SprayTrajViewer
                 $"  分割面数：{Math.Max(res.plane_count, 1)}\n" +
                 $"  行数：{res.rows}\n" +
                 rowReplan +
+                $"  平面规划倾角：{planningTiltInfo}\n" +
                 $"  轨迹点：{res.count}\n" +
                 $"  平面残差 RMS：{res.plane_rms:F3} mm\n" +
                 $"  主面法向：({res.normal_x:F3}, {res.normal_y:F3}, {res.normal_z:F3})\n" +
@@ -1908,8 +1974,7 @@ namespace SprayTrajViewer
             ApplyFixedVisibility();
         }
 
-        // 原始轨迹没有面编号。用枪轴和喷距找落点，再按重建面的法向、距离和范围归属。
-        // 不把换面段归给任何一个面，也不跨越原轨迹的关枪断点。
+        // 旧算法库未提供面编号时，用喷束落点估算喷涂段所属面。
         int FindPreviewFace(SprayTrajPoint a, SprayTrajPoint b)
         {
             var axis = new Vector3D(a.i+b.i, a.j+b.j, a.k+b.k);
@@ -1930,8 +1995,10 @@ namespace SprayTrajViewer
                 double v = Vector3D.DotProduct(delta, new Vector3D(p.vx, p.vy, p.vz));
                 double outsideU = Math.Max(0, Math.Max(p.minU-u, u-p.maxU));
                 double outsideV = Math.Max(0, Math.Max(p.minV-v, v-p.maxV));
+                if (_facePreviewAim.HasValue && align <= 0) continue;
+                double angleWeight = _facePreviewAim.HasValue ? 1 : 25;
                 double score = normalError + Math.Sqrt(outsideU*outsideU + outsideV*outsideV)
-                             + 25*(1-Math.Min(1,Math.Abs(align))) + (align < 0 ? 0.25 : 0);
+                             + angleWeight*(1-Math.Min(1,Math.Abs(align))) + (align < 0 ? 0.25 : 0);
                 if(score < bestScore){ bestScore = score; best = f; }
             }
             return best;
@@ -1945,34 +2012,86 @@ namespace SprayTrajViewer
                 Viewport.Children.Remove(_facePreview);
                 _facePreview = null;
             }
+            if (_facePreviewMove != null)
+            {
+                Viewport.Children.Remove(_facePreviewMove);
+                _facePreviewMove = null;
+            }
+            if (_facePreviewAxis != null)
+            {
+                Viewport.Children.Remove(_facePreviewAxis);
+                _facePreviewAxis = null;
+            }
             BtnShowAllFaces.IsEnabled = IsFacePreviewActive;
             TxtFacePreview.Text = "选面查看轨迹";
             if(GridFaces.SelectedItem is not FaceRow face) return;
 
             var points = new Point3DCollection();
+            var moves = new Point3DCollection();
+            bool hasFaceIds = _trajectoryFaceIds.Length == _lastTraj.Count;
+            var plane = _planes[face.Face];
+            var center = new Point3D(plane.cx, plane.cy, plane.cz);
+            SprayTrajPoint representative = default;
+            double nearest = double.PositiveInfinity;
             for(int i=1; i<_lastTraj.Count; ++i)
             {
                 var a = _lastTraj[i-1];
                 var b = _lastTraj[i];
-                if(a.spray == 0 || b.spray == 0 || a.kind != 0 || b.kind != 0) continue;
+                bool spray = a.spray != 0 && b.spray != 0 && a.kind == 0 && b.kind == 0;
+                bool sameFace = hasFaceIds
+                    ? _trajectoryFaceIds[i-1] == face.Face && _trajectoryFaceIds[i] == face.Face
+                    : spray && FindPreviewFace(a,b) == face.Face;
+                if (!sameFace) continue;
                 var step = new Vector3D(b.x-a.x, b.y-a.y, b.z-a.z);
-                if(step.LengthSquared < 1e-12 || step.LengthSquared > 225) continue;
-                if(FindPreviewFace(a,b) != face.Face) continue;
+                if (step.LengthSquared < 1e-12 || (!hasFaceIds && step.LengthSquared > 225)) continue;
                 var from = DispP(a.x,a.y,a.z);
                 var to = DispP(b.x,b.y,b.z);
-                points.Add(new Point3D(from.x,from.y,from.z));
-                points.Add(new Point3D(to.x,to.y,to.z));
+                var target = spray ? points : moves;
+                target.Add(new Point3D(from.x,from.y,from.z));
+                target.Add(new Point3D(to.x,to.y,to.z));
+                if (!spray) continue;
+                var landing = new Point3D(a.x, a.y, a.z) + new Vector3D(a.i, a.j, a.k)*_facePreviewStandoff;
+                double distance = (landing-center).LengthSquared;
+                if (distance < nearest)
+                {
+                    nearest = distance;
+                    representative = a;
+                }
             }
 
             int count = points.Count/2;
+            int moveCount = moves.Count/2;
             TxtFacePreview.Text = count > 0 ? $"面 {face.Face} · 规划喷涂轨迹"
                                             : $"面 {face.Face} · 无规划喷涂段";
+            if (moveCount > 0)
+            {
+                _facePreviewMove = new LinesVisual3D { Points = moves, Color = Colors.DeepSkyBlue, Thickness = 2.5 };
+                if (ChkShowMove.IsChecked == true) Viewport.Children.Add(_facePreviewMove);
+                TxtFacePreview.Text += " · 金色喷涂 / 蓝色关枪";
+            }
             if(count > 0)
             {
                 _facePreview = new LinesVisual3D { Points = points, Color = Colors.Gold, Thickness = 4 };
                 Viewport.Children.Add(_facePreview);
+                var q = representative;
+                var from = DispP(q.x, q.y, q.z);
+                var to = DispP(q.x + q.i*_facePreviewStandoff, q.y + q.j*_facePreviewStandoff,
+                               q.z + q.k*_facePreviewStandoff);
+                _facePreviewAxis = new ArrowVisual3D
+                {
+                    Point1 = new Point3D(from.x, from.y, from.z),
+                    Point2 = new Point3D(to.x, to.y, to.z),
+                    Diameter = 3,
+                    Fill = Brushes.LightSkyBlue,
+                };
+                Viewport.Children.Add(_facePreviewAxis);
+                var axis = new Vector3D(q.i, q.j, q.k);
+                double tilt = Vector3D.AngleBetween(axis, new Vector3D(-plane.nx, -plane.ny, -plane.nz));
+                TxtFacePreview.Text += $" · 枪轴倾角 {tilt:F1}°";
+                if (_facePreviewAim is Vector3D aim)
+                    TxtFacePreview.Text += $" · 距基座 −Y {Vector3D.AngleBetween(axis, aim):F1}°";
             }
-            App.Log("FACE/PREVIEW", null, $"face={face.Face} segments={count}");
+            App.Log("FACE/PREVIEW", null, $"face={face.Face} spray={count} move={moveCount}");
         }
 
         void FillFaceTable()
@@ -2172,6 +2291,7 @@ namespace SprayTrajViewer
         /// <summary>只合并可以用同一根插补弦线表示的点，原始和修正轨迹共用索引。</summary>
         IReadOnlyList<int>? SelectExportIndices(bool withSafety)
         {
+            if (_facePreviewAim.HasValue) return null;
             if (withSafety && (_evaluatedCornerWindow > 0 || _motionProfile.Length > 0)) return null;
             if (_exportPointSpacingMm <= PlanningPointSpacingMm || _lastTraj.Count < 3) return null;
             RobotSafetyPoint[]? safe = withSafety ? _safetyPts : null;
@@ -2377,9 +2497,11 @@ namespace SprayTrajViewer
         {
             0 => "基座 +X",
             1 => "基座 −X",
-            2 => "重力向上",
-            3 => "重力向下",
-            4 => "自定义三分量",
+            2 => "基座 +Y",
+            3 => "基座 −Y",
+            4 => "重力向上",
+            5 => "重力向下",
+            6 => "自定义三分量",
             _ => "未指定（库默认 +Z）",
         };
 
@@ -2547,7 +2669,7 @@ namespace SprayTrajViewer
 
             // ---------- 步骤 4：修正轨迹 + 风险点 ----------
             if (_safetyPts.Length > 0)
-                RenderSafetyOverlay(_safetyPts, ChkShowFixed.IsChecked != false);
+                RenderSafetyOverlay(_safetyPts);
 
             // ---------- 步骤 5：取景 ----------
             // 换坐标系后工件已经挪到别处，ZoomExtents 给的默认方向往往是"从下往上看"，
@@ -2587,8 +2709,10 @@ namespace SprayTrajViewer
         string AutoExportDir()
         {
             string root = ResolveExportRoot();
-            if (SelectedSafetyModel != RobotSafetyModel.CgxiG20) return root;
-            root = System.IO.Path.Combine(root, "CGXi-G20");
+            if (SelectedSafetyModel == RobotSafetyModel.Vs087) return root;
+            root = System.IO.Path.Combine(root, SafetyModelId(SelectedSafetyModel));
+            if (SelectedSafetyModel == RobotSafetyModel.CgxiG9)
+                return UseG9Bent ? System.IO.Path.Combine(root, "bent-tcp2") : root;
             if (UseG20Bent) root = System.IO.Path.Combine(root, "bent-90");
             double roll = ReadG20Roll();
             return double.IsFinite(roll) && roll != 0 && Math.Abs(roll) <= 180
@@ -2844,10 +2968,10 @@ namespace SprayTrajViewer
                 "【安全层违规不删点（report-only）】\r\n" +
                 "  两份 plan.json 与对应 CSV **点数完全一致、几何原样**。\r\n" +
                 "  GunOpen 严格等于 CSV 的 spray 列，不因违规关枪。\r\n" +
-                "  IsValid 恒为 true —— 与 traj_to_denso_plan.py 生成的口径一致。\r\n" +
+                "  规划倾角轨迹若复核发现跳变，保留完整几何供诊断，并将修正后计划标为不可执行。\r\n" +
                 "  违规信息只作统计与诊断，落在：\r\n" +
                 "    · Meta.FlaggedPoints（被判违规的点数，这些点仍在 Points 里）；\r\n" +
-                "    · Meta.BlockPolicy = \"report-only\"；\r\n" +
+                "    · Meta.BlockPolicy 标明是否因跳变禁用执行；\r\n" +
                 "    · *_safe.csv 的 violation 列（逐点位掩码）。\r\n" +
                 "  这样做是因为违规**大概率是判定代码的问题**而不是真撞件：\r\n" +
                 "  先把完整几何交给模拟平台跑出来看，再回头定位是谁算错了。\r\n\r\n" +
@@ -2883,6 +3007,11 @@ namespace SprayTrajViewer
             var s = new System.Text.StringBuilder();
             if (double.IsFinite(k)) s.Append("\"TiltK\": ").Append(k.ToString("F0", ci)).Append(", ");
             if (double.IsFinite(mx)) s.Append("\"TiltMax\": ").Append(mx.ToString("F0", ci)).Append(", ");
+            // 基准轴决定 α，是倾角结果的第一变量；不落盘就无法事后判断"这份是不是用旧 ±X 口径算的"。
+            string[] refNames = { "auto(基座±X)", "base+X", "base-X", "base+Y", "base-Y", "gravity(up)", "base2part" };
+            int refMode = Math.Clamp(CmbTiltRef.SelectedIndex, 0, refNames.Length - 1);
+            s.Append("\"TiltRefMode\": ").Append(refMode).Append(", ")
+             .Append("\"TiltRef\": \"").Append(refNames[refMode]).Append("\", ");
             return s.ToString();
         }
 
@@ -2905,6 +3034,7 @@ namespace SprayTrajViewer
             var safeBase = ExportSafetyPts();
             int n = useSafe ? safeBase.Length : trajBase.Count;
             bool timed = useSafe && _motionProfile.Length > 1 && _motionProfile.Length == n;
+            bool continuityBlocked = useSafe && _facePreviewAim.HasValue && HasTrajectoryJump(safeBase);
             // 违规标记：useSafe 时按安全层结果打标，但**不删点**。
             // （2026-11-10 用户要求"不安全先不拦"：违规大概率是判定代码的问题，
             //  需要把几何原样交给 DensoArmKine 看清楚，再回头定位是谁算错了。）
@@ -2914,7 +3044,7 @@ namespace SprayTrajViewer
             foreach (int i in indices ?? Enumerable.Range(0, n))
             {
                 if ((useSafe ? safeBase[i].spray : trajBase[i].spray) == 0) continue;
-                ++nSpray;
+                if (!continuityBlocked) ++nSpray;
                 if (ok != null && !ok[i]) ++nDrop;
             }
 
@@ -2930,6 +3060,8 @@ namespace SprayTrajViewer
               .Append("\"SourceText\": \"").Append(useSafe ? "修正后轨迹（安全层输出）" : "算法原始轨迹（未修正）").Append("\", ")
               .Append(useSafe ? $"\"PosePolicy\": \"geometry-first\", \"RobotModel\": \"{SafetyModelId(_evaluatedModel)}\", " : "")
               .Append(useSafe && _evaluatedBentGun ? "\"ToolPreset\": \"G20-bent-90\", " : "")
+              .Append(useSafe && _evaluatedModel == RobotSafetyModel.CgxiG9Bent
+                  ? "\"ToolPreset\": \"G9-bent-tcp2\", " : "")
               .Append(useSafe && _evaluatedGunRoll != 0 ? "\"GunRollDeg\": " + F6(_evaluatedGunRoll, ci) + ", " : "")
               .Append(timed ? "\"MotionTimeSec\": " + F6(_motionProfile[^1].Time, ci) + ", " : "")
               .Append("\"TiltMode\": \"").Append(ChkTiltPerPoint.IsChecked == true ? "per-point" : "face").Append("\", ")
@@ -2950,7 +3082,9 @@ namespace SprayTrajViewer
               // 现在一点都没删，用 Drop 会让人以为 1495 里少了 508 个，反而更糊涂。
               .Append("\"FlaggedPoints\": ").Append(nDrop).Append(", ")
               // 明确写出策略，避免下游猜"到底拦没拦"
-              .Append("\"BlockPolicy\": \"report-only\", ")
+              .Append(continuityBlocked
+                  ? "\"BlockPolicy\": \"blocked-discontinuity\", "
+                  : "\"BlockPolicy\": \"report-only\", ")
               .Append("\"Verdict\": \"").Append(JsonEsc(useSafe ? TxtSafetyVerdict.Text : "未评估")).Append("\", ")
               // 坐标系与配套点云：CSV 里的数字是基座系还是相机系，事后从数字本身**看不出来**
               // （两者都是一千多毫米量级的正数）。不写这两个键，拿到一份 json 只能靠
@@ -3044,6 +3178,7 @@ namespace SprayTrajViewer
                 // 滚转沿完整规划路径传播。减少导出点时，保留每个入选点已经算好的姿态。
                 if (indices != null && (emittedIndex >= indices.Count || indices[emittedIndex] != i)) continue;
                 ++emittedIndex;
+                if (continuityBlocked) gunOn = false;
                 if (gunOn) ++nGunOn;
 
                 if (rollRad != 0)
@@ -3076,10 +3211,12 @@ namespace SprayTrajViewer
                 rz = Norm180(rz * 180.0 / Math.PI);
 
                 string seedJson = "";
-                if (useSafe && _evaluatedModel == RobotSafetyModel.CgxiG20)
+                if (useSafe && (_evaluatedModel == RobotSafetyModel.CgxiG20 ||
+                                _evaluatedModel == RobotSafetyModel.CgxiG9 ||
+                                _evaluatedModel == RobotSafetyModel.CgxiG9Bent))
                 {
                     var p = safeBase[i];
-                    if (p.ikOk != 0 && p.marginDeg >= 0 && p.theta is { Length: 6 } joints &&
+                    if (!continuityBlocked && p.ikOk != 0 && p.marginDeg >= 0 && p.theta is { Length: 6 } joints &&
                         joints.All(double.IsFinite))
                         seedJson = ", \"IkSeedDeg\": [" + string.Join(", ", joints.Select(v => F6(v, ci))) + "]";
                 }
@@ -3088,7 +3225,7 @@ namespace SprayTrajViewer
                 //
                 // 字段格式与 traj_to_denso_plan.py 完全一致（Joints/Cartesian/SpeedPercent/
                 // GunOpen/Label/IsValid），不多不少。
-                // IsValid 恒 true —— 和生成器口径一致，违规信息只留在 *_safe.csv 里诊断。
+                // 有跳变时整份计划只用于诊断，逐点跳过会形成新的长跨段。
                 string timingJson = timed
                     ? ", \"TimeSec\": " + F6(_motionProfile[i].Time, ci) +
                       ", \"TcpSpeedMmSec\": " + F6(_motionProfile[i].Speed, ci)
@@ -3099,7 +3236,7 @@ namespace SprayTrajViewer
                   + "\"SpeedPercent\": 30, "
                   + "\"GunOpen\": " + (gunOn ? "true" : "false") + ", "
                   + "\"Label\": \"v" + (int)Math.Round(speed, MidpointRounding.AwayFromZero) + "\", "
-                  + "\"IsValid\": true" + seedJson + timingJson + " }");
+                  + "\"IsValid\": " + (continuityBlocked ? "false" : "true") + seedJson + timingJson + " }");
             }
 
             sb.Append(string.Join(",\n", rows)).Append("\n  ]\n}\n");
@@ -3141,8 +3278,12 @@ namespace SprayTrajViewer
         private double _exportPointSpacingMm = PlanningPointSpacingMm;
         private double _safetyExportClearanceMm = 2.0;
         private List<SprayTrajPoint> _lastTraj = new();
+        private int[] _trajectoryFaceIds = Array.Empty<int>();
         private LinesVisual3D? _facePreview;
+        private LinesVisual3D? _facePreviewMove;
+        private ArrowVisual3D? _facePreviewAxis;
         private double _facePreviewStandoff;
+        private Vector3D? _facePreviewAim;
         private RobotSafetyPoint[] _safetyPts = Array.Empty<RobotSafetyPoint>();
         private RobotSafetyModel _evaluatedModel = RobotSafetyModel.Vs087;
         private double _evaluatedGunRoll;
@@ -3150,6 +3291,7 @@ namespace SprayTrajViewer
         private double _evaluatedSafetySpacing;
         private bool _evaluatedBentGun;
         bool UseG20Bent => SelectedSafetyModel == RobotSafetyModel.CgxiG20 && ChkG20Bent?.IsChecked == true;
+        bool UseG9Bent => SelectedSafetyModel == RobotSafetyModel.CgxiG9 && ChkG9Bent?.IsChecked == true;
         private readonly List<Visual3D> _riskVisuals = new();
         // 修正后轨迹分两条画：喷涂青、空移紫。LinesVisual3D 只有一个 Color，
         // 合成一条的话空移段就会跟喷涂段同色，"哪一段是空走"在修正层就看不出来了。
@@ -3166,9 +3308,28 @@ namespace SprayTrajViewer
         // 严重度分组，与 C++ 侧 RS_VIOL_* 的 P0/P1/P2 划分一致
         const uint MaskP0 = RobotSafetyRule.IkFail | RobotSafetyRule.LinkHit | RobotSafetyRule.ToolHit
                           | RobotSafetyRule.SelfCollision;
-        const uint MaskP1 = RobotSafetyRule.Clearance | RobotSafetyRule.JointLimit | RobotSafetyRule.SprayAngle
-                          | RobotSafetyRule.AimMiss;
+        const uint MaskP1 = RobotSafetyRule.Clearance | RobotSafetyRule.JointLimit | RobotSafetyRule.SprayAngle;
         const uint MaskP2 = RobotSafetyRule.NearSingular | RobotSafetyRule.TiltJump | RobotSafetyRule.StepJump;
+        static bool HasTrajectoryJump(IReadOnlyList<RobotSafetyPoint> points)
+        {
+            const uint cartesianJump = RobotSafetyRule.TiltJump | RobotSafetyRule.StepJump;
+            RobotSafetyPoint previous = default;
+            foreach (var point in points)
+            {
+                if ((point.violation & cartesianJump) != 0) return true;
+                // 与运动时间规划使用同一关节解支跳变阈值，关闭运动时间规划时也复核。
+                if (previous.ikOk != 0 && point.ikOk != 0 &&
+                    previous.marginDeg >= 0 && point.marginDeg >= 0 &&
+                    ((previous.violation | point.violation) & MaskP0) == 0 &&
+                    previous.theta is { Length: 6 } from && point.theta is { Length: 6 } to)
+                {
+                    for (int joint = 0; joint < 6; ++joint)
+                        if (Math.Abs(from[joint] - to[joint]) > 30.0) return true;
+                }
+                previous = point;
+            }
+            return false;
+        }
 
         async void BtnSafety_Click(object sender, RoutedEventArgs e)
         {
@@ -3187,10 +3348,18 @@ namespace SprayTrajViewer
             CmbSafetyModel_Changed(sender, null!);
         }
 
+        void G9Bent_Changed(object sender, RoutedEventArgs e)
+        {
+            if (!IsLoaded || SelectedSafetyModel != RobotSafetyModel.CgxiG9) return;
+            CmbSafetyModel_Changed(sender, null!);
+        }
+
         void UpdateG20PresetLength()
         {
             double length = ParseDouble(TxtToolLen.Text, 450);
             if (UseG20Bent && length == 450) TxtToolLen.Text = "453.08";
+            else if (SelectedSafetyModel == RobotSafetyModel.CgxiG9 && length == 450) TxtToolLen.Text = "453.08";
+            else if (SelectedSafetyModel == RobotSafetyModel.Vs087 && length == 453.08) TxtToolLen.Text = "450";
             else if (!UseG20Bent && length == 453.08) TxtToolLen.Text = "450";
         }
 
@@ -3202,7 +3371,7 @@ namespace SprayTrajViewer
             _safetyPts = Array.Empty<RobotSafetyPoint>();
             CardSafety.Visibility = Visibility.Collapsed;
             TxtSafetyInline.Text = "G20 滚转已修改，请重新评估";
-            RenderSafetyOverlay(_safetyPts, false);
+            RenderSafetyOverlay(_safetyPts);
         }
 
         double ReadG20Roll() => ParseDouble(TxtG20Roll?.Text ?? "0", double.NaN);
@@ -3222,19 +3391,26 @@ namespace SprayTrajViewer
             _safetyPts = Array.Empty<RobotSafetyPoint>();
             CardSafety.Visibility = Visibility.Collapsed;
             TxtSafetyInline.Text = "转角过渡或点距已修改，请重新评估";
-            RenderSafetyOverlay(_safetyPts, false);
+            RenderSafetyOverlay(_safetyPts);
         }
 
         void CmbSafetyModel_Changed(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
         {
             if (!IsLoaded) return;
             UpdateG20PresetLength();
+            bool isG20 = SelectedSafetyModel == RobotSafetyModel.CgxiG20;
+            ChkG20Bent.IsEnabled = isG20;
+            ChkG9Bent.Visibility = SelectedSafetyModel == RobotSafetyModel.CgxiG9
+                ? Visibility.Visible : Visibility.Collapsed;
+            PanelToolLength.Visibility = UseG9Bent ? Visibility.Collapsed : Visibility.Visible;
+            TxtG9ToolCalibration.Visibility = UseG9Bent ? Visibility.Visible : Visibility.Collapsed;
+            TxtG20Roll.IsEnabled = isG20;
             ShowOutDir();
             if (_safetyPts.Length == 0) return;
             _safetyPts = Array.Empty<RobotSafetyPoint>();
             CardSafety.Visibility = Visibility.Collapsed;
-            TxtSafetyInline.Text = $"机型已切换为 {SafetyModelId(SelectedSafetyModel)}，请重新评估";
-            RenderSafetyOverlay(_safetyPts, false);
+            TxtSafetyInline.Text = "机型或工具已切换，请重新评估";
+            RenderSafetyOverlay(_safetyPts);
         }
 
         void CmbBaseMode_Changed(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
@@ -3254,7 +3430,7 @@ namespace SprayTrajViewer
         void CmbLiftDir_Changed(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
         {
             if (PanelLiftCustom == null) return;
-            PanelLiftCustom.Visibility = CmbLiftDir.SelectedIndex == 4
+            PanelLiftCustom.Visibility = CmbLiftDir.SelectedIndex == 6
                 ? Visibility.Visible : Visibility.Collapsed;
         }
 
@@ -3265,40 +3441,45 @@ namespace SprayTrajViewer
         {
             switch (CmbLiftDir.SelectedIndex)
             {
-                // ---------- 基座 ±X：换算到点云系 ----------
+                // ---------- 基座 ±X / ±Y：换算到点云系 ----------
                 case 0:
                 case 1:
+                case 2:
+                case 3:
                     {
                         var bp = BuildBasePose();
                         double sx, sy, sz;
+                        int axis = CmbLiftDir.SelectedIndex / 2;          // 0=X轴 1=Y轴
+                        bool negative = (CmbLiftDir.SelectedIndex & 1) != 0; // 奇数=负向
                         if (bp != null)
                         {
                             // R_base = T_base_in_cloud 的旋转部分（行主序）；
-                            // 基座 +X 在点云系 = R_base·(1,0,0) = 第 1 列。
-                            sx = bp[0]; sy = bp[4]; sz = bp[8];
+                            // 基座 +X 在点云系 = R_base·(1,0,0) = 第 1 列 (bp[0],bp[4],bp[8])，
+                            // 基座 +Y = 第 2 列 (bp[1],bp[5],bp[9])。
+                            sx = bp[axis]; sy = bp[4 + axis]; sz = bp[8 + axis];
                         }
                         else
                         {
                             // 自动假设基座位姿：没有矩阵可换，点云系即参照系
-                            sx = 1; sy = 0; sz = 0;
+                            sx = axis == 0 ? 1 : 0; sy = axis == 0 ? 0 : 1; sz = 0;
                         }
-                        return CmbLiftDir.SelectedIndex == 1
+                        return negative
                             ? new[] { -sx, -sy, -sz }
                             : new[] { sx, sy, sz };
                     }
 
                 // ---------- 重力向上 / 向下：与「重力向上」下拉同一个口径 ----------
-                case 2:
-                case 3:
+                case 4:
+                case 5:
                     {
                         var up = BuildUpVector() ?? new double[] { 0, 0, 1 };
-                        return CmbLiftDir.SelectedIndex == 3
+                        return CmbLiftDir.SelectedIndex == 5
                             ? new[] { -up[0], -up[1], -up[2] }
                             : up;
                     }
 
                 // ---------- 自定义三分量 ----------
-                case 4:
+                case 6:
                     {
                         double lx = ParseDouble(TxtLiftX.Text, 1);
                         double ly = ParseDouble(TxtLiftY.Text, 0);
@@ -3373,6 +3554,77 @@ namespace SprayTrajViewer
         ///   3. 「手动输入」→ 按原点 + 朝向偏转拼。约定基座 +Z 竖直向上、+X 指向工件质心。
         ///   4. 「自动假设」→ null，交给核心库按工件质心猜（报告里会标注 baseAuto=1）。
         /// </summary>
+        /// <summary>
+        /// 倾角基准轴名称（与 CmbTiltRef 七项一一对应）。轨迹生成与安全评估共用同一个下拉，
+        /// 避免“生成侧写死一个方向、安全侧又给一个窗口”两套参数打架。
+        /// </summary>
+        string TiltRefName() => CmbTiltRef.SelectedIndex switch
+        {
+            0 => "自动：基座 ±X",
+            1 => "基座 +X",
+            2 => "基座 −X",
+            3 => "基座 +Y",
+            4 => "基座 −Y",
+            5 => "重力向上",
+            6 => "基座→工件",
+            _ => "未指定",
+        };
+
+        /// <summary>
+        /// 把 CmbTiltRef 的选择换算成点云系方向向量（供规划倾角 aim 使用）。
+        /// bp = T_base_in_cloud（行主序 4x4）：第 c 列前三个分量 = 基座 +axis 在点云系的方向。
+        /// 返回 null 表示缺少基座位姿（无法把基座轴换算到点云系）。
+        /// 语义与安全层 robot_safety.cpp 的 tiltRefW 对齐：
+        ///   0 自动 ±X：按工件质心在基座 X 上的投影选 +X/−X，使基准指向工件一侧；
+        ///   1..4 = 基座 ±X/±Y；5 = 基座 +Z（重力向上）；
+        ///   6 基座→工件：质心相对基座原点的水平投影方向；若工件几乎在基座正上方则退回自动 ±X。
+        /// </summary>
+        double[]? BuildTiltRefVector(double[]? bp, out string detail)
+        {
+            int mode = Math.Clamp(CmbTiltRef.SelectedIndex, 0, 6);
+            detail = TiltRefName();
+            if (bp == null) return null;
+            double ax0 = bp[0], ax1 = bp[4], ax2 = bp[8];      // 基座 +X（点云系）
+            double ay0 = bp[1], ay1 = bp[5], ay2 = bp[9];      // 基座 +Y（点云系）
+            double az0 = bp[2], az1 = bp[6], az2 = bp[10];     // 基座 +Z（点云系）
+            switch (mode)
+            {
+                case 1: return new[] {  ax0,  ax1,  ax2 };
+                case 2: return new[] { -ax0, -ax1, -ax2 };
+                case 3: return new[] {  ay0,  ay1,  ay2 };
+                case 4: return new[] { -ay0, -ay1, -ay2 };
+                case 5: return new[] {  az0,  az1,  az2 };
+            }
+            // 0/6 需要工件质心相对基座原点的方向
+            double cx = 0, cy = 0, cz = 0;
+            int step = Math.Max(1, _cloud.Count / 4000), cnt = 0;
+            for (int i = 0; i < _cloud.Count; i += step)
+            {
+                cx += _cloud[i].x; cy += _cloud[i].y; cz += _cloud[i].z; cnt++;
+            }
+            if (cnt == 0) return null;
+            cx /= cnt; cy /= cnt; cz /= cnt;
+            double dx = cx - bp[3], dy = cy - bp[7], dz = cz - bp[11];
+            double bx = dx * ax0 + dy * ax1 + dz * ax2;        // 基座系 X 分量
+            double by = dx * ay0 + dy * ay1 + dz * ay2;        // 基座系 Y 分量
+            if (mode == 6)
+            {
+                double hl = Math.Sqrt(bx * bx + by * by);
+                if (hl > 1e-6)
+                {
+                    double ux = (bx * ax0 + by * ay0) / hl;
+                    double uy = (bx * ax1 + by * ay1) / hl;
+                    double uz = (bx * ax2 + by * ay2) / hl;
+                    return new[] { ux, uy, uz };
+                }
+                // 工件几乎在基座正上方：退回自动 ±X
+                detail = "基座→工件(质心水平距≈0，退回自动 ±X)";
+            }
+            bool positive = bx >= 0;
+            if (mode == 0) detail = positive ? "自动：基座 +X" : "自动：基座 −X";
+            return positive ? new[] { ax0, ax1, ax2 } : new[] { -ax0, -ax1, -ax2 };
+        }
+
         double[]? BuildBasePose()
         {
             // 1) 手眼标定优先：标定值永远比"看着填的数"可信
@@ -3440,7 +3692,7 @@ namespace SprayTrajViewer
             // 手动点按钮时才拦下来问 —— 那时人是准备好看结论的。
             if (!auto && !CheckUpDirConsistency()) return;
 
-            var model = SelectedSafetyModel;
+            var model = UseG9Bent ? RobotSafetyModel.CgxiG9Bent : SelectedSafetyModel;
             var p = Native.robot_safety_default_params();
             // 喷距必须与生成时一致 —— 倾斜是绕面点的球面旋转，喷距错了球心就错，
             // 后面「可达 / 碰撞」的结论全部不成立，所以这里强制取界面上的生成值。
@@ -3478,7 +3730,9 @@ namespace SprayTrajViewer
                 return;
             }
             // 按工件几何和基座位置搜索枪轴，可选平移或等比缩放整条 TCP 路径。
-            p.fastPose = RobotSafetyPose.GeometryFirst
+            bool usePlannedAxis = _facePreviewAim.HasValue;
+            p.fastPose = usePlannedAxis ? RobotSafetyPose.GeometryFirst | RobotSafetyPose.UsePlannedAxis
+                       : RobotSafetyPose.GeometryFirst
                        | (ChkFastPose.IsChecked == true ? RobotSafetyPose.Fast : 0)
                        | (ChkTiltPerPoint.IsChecked == true ? RobotSafetyPose.PerPoint : 0)
                        | (ChkReachAssist.IsChecked == true ? RobotSafetyPose.ReachAssist : 0)
@@ -3487,6 +3741,9 @@ namespace SprayTrajViewer
             // 安全层里 "往上/往下" 是按基座 +Z 定义的重力，平放面没有"往上扳"可言，
             // 只能选往 +X 还是 −X 侧倾。基座位姿未知时核心库会忽略它。
             p.tiltSideX = CmbTiltSide.SelectedIndex switch { 1 => 1.0, 2 => -1.0, _ => 0.0 };
+            // 倾角基准轴：决定 tilt = 系数×α/90 里的 α。默认 0 = 基座 ±X（历史口径），
+            // 现场换机型/侧装后建议选 6 = 基座→工件（质心水平投影），不再依赖 DENSO 摆放假设。
+            p.tiltRefMode = Math.Clamp(CmbTiltRef.SelectedIndex, 0, 6);
 
             double[]? basePose = BuildBasePose();
             double cornerWindow = ParseDouble(TxtCornerWindow.Text, double.NaN);
@@ -3524,6 +3781,7 @@ namespace SprayTrajViewer
             CmbSafetyModel.IsEnabled = false;
             TxtG20Roll.IsEnabled = false;
             ChkG20Bent.IsEnabled = false;
+            ChkG9Bent.IsEnabled = false;
             TxtCornerWindow.IsEnabled = false;
             TxtPointSpacing.IsEnabled = false;
             ChkMotionTiming.IsEnabled = TxtMotionStraight.IsEnabled = TxtMotionTurn.IsEnabled = false;
@@ -3600,11 +3858,12 @@ namespace SprayTrajViewer
             {
                 try { Native.robot_safety_free(ref st); } catch { }
                 CmbSafetyModel.IsEnabled = true;
-                TxtG20Roll.IsEnabled = true;
+                TxtG20Roll.IsEnabled = SelectedSafetyModel == RobotSafetyModel.CgxiG20;
                 TxtCornerWindow.IsEnabled = true;
                 TxtPointSpacing.IsEnabled = true;
                 ChkMotionTiming.IsEnabled = TxtMotionStraight.IsEnabled = TxtMotionTurn.IsEnabled = true;
-                ChkG20Bent.IsEnabled = true;
+                ChkG20Bent.IsEnabled = SelectedSafetyModel == RobotSafetyModel.CgxiG20;
+                ChkG9Bent.IsEnabled = true;
                 BtnSafety.IsEnabled = true;
             }
 
@@ -3633,9 +3892,11 @@ namespace SprayTrajViewer
                 else if ((q.violation & MaskP2) != 0) nP2++;
             }
 
+            bool continuityBlocked = usePlannedAxis && HasTrajectoryJump(got);
+            bool rejected = nP0 > 0 || continuityBlocked;
             bool hasWarnings = nP1 > 0 || nP2 > 0;
-            string verdict = nP0 > 0 ? "REJECT" : (hasWarnings ? "PASS WITH WARNINGS" : "PASS");
-            Color vColor = nP0 > 0 ? Color.FromRgb(248, 113, 113)
+            string verdict = rejected ? "REJECT" : (hasWarnings ? "PASS WITH WARNINGS" : "PASS");
+            Color vColor = rejected ? Color.FromRgb(248, 113, 113)
                          : hasWarnings ? Color.FromRgb(251, 191, 36)
                                    : Color.FromRgb(74, 222, 128);
 
@@ -3663,6 +3924,7 @@ namespace SprayTrajViewer
             // 那只是记账口径（R.reachable 被填成 n），会让人以为测过了。
             sb.AppendLine($"机器人 {SafetyModelId(model)}");
             if (bentGun) sb.AppendLine($"折弯枪 90° · 短颈 65 mm · 枪身 {p.toolLen:F2} mm");
+            if (model == RobotSafetyModel.CgxiG9Bent) sb.AppendLine("折弯枪 · 使用现场 TCP_2 标定");
             if (gunRoll != 0) sb.AppendLine($"固定枪身滚转 {gunRoll:G}°（试验）");
             if (cornerWindow > 0)
             {
@@ -3697,7 +3959,8 @@ namespace SprayTrajViewer
                 App.Log("MOTION", null, timingError);
             }
             sb.AppendLine($"轨迹与枪姿 · 枪体干涉 {Rule(9)} · 喷角超限 {Rule(5)} · 枪轴跳变 {Rule(7)} · TCP 步长异常 {Rule(10)}");
-            sb.AppendLine($"落点缺少点云支撑 {sum.aimMissPoints} 点（名义喷距附近）");
+            if (continuityBlocked)
+                sb.AppendLine("复核发现跳变，修正后计划仅供诊断，已标为不可执行");
             if (p.requireReach != 0)
                 sb.AppendLine($"机器人复核 · IK 收敛 {sum.reachable}/{sum.count}" +
                               $"（{(sum.count > 0 ? 100.0 * sum.reachable / sum.count : 0):F1}%）");
@@ -3706,11 +3969,18 @@ namespace SprayTrajViewer
             sb.AppendLine($"最小表面距离 {sum.minClearanceMm:F2} mm" +
                           (sum.minClearanceMm < 0 ? "  ← 穿透" : ""));
             sb.AppendLine($"　枪体 {ToolDesc()}　连杆 {LinkDesc()}");
-            sb.AppendLine($"喷角 均值 {sum.tiltMeanDeg:F1}° · p95 {sum.tiltP95Deg:F1}° · 最大 {sum.tiltMaxDeg:F1}°");
-            sb.AppendLine((p.fastPose & RobotSafetyPose.PerPoint) != 0
-                ? $"枪轴：面内连续变化 · 每步预算 {p.tiltRateDeg:F1}°"
-                : $"枪轴：面组固定 · 检查换面跳变（每步预算 {p.tiltRateDeg:F1}°）");
-            sb.AppendLine($"几何优先 · 倾角系数 {p.tiltNonUpDeg:F0}° · 喷角告警 {p.maxSprayAngleDeg:F0}°");
+            if (usePlannedAxis)
+            {
+                sb.AppendLine($"沿用规划枪轴 · 每步转角上限 {p.tiltRateDeg:F1}°");
+            }
+            else
+            {
+                sb.AppendLine($"喷角 均值 {sum.tiltMeanDeg:F1}° · p95 {sum.tiltP95Deg:F1}° · 最大 {sum.tiltMaxDeg:F1}°");
+                sb.AppendLine((p.fastPose & RobotSafetyPose.PerPoint) != 0
+                    ? $"枪轴：面内连续变化 · 每步预算 {p.tiltRateDeg:F1}°"
+                    : $"枪轴：面组固定 · 检查换面跳变（每步预算 {p.tiltRateDeg:F1}°）");
+                sb.AppendLine($"几何优先 · 倾角系数 {p.tiltNonUpDeg:F0}° · 喷角告警 {p.maxSprayAngleDeg:F0}°");
+            }
             if ((p.fastPose & RobotSafetyPose.ReachAssist) != 0 && (p.fastPose & RobotSafetyPose.PerPoint) != 0
                 && p.requireReach != 0 && sum.baseAuto == 0)
                 sb.AppendLine($"枪轴搜索侧倾和俯仰 · 搜索到 {Math.Min(89.0, Math.Min(p.tiltMaxDeg, p.maxSprayAngleDeg)):F0}°");
@@ -3791,7 +4061,7 @@ namespace SprayTrajViewer
             // 默认值是 **false 不是 null**，普通未勾选复选框会老实返回 false —— 曾因此
             // 修正层默认整层不画。XAML 里已给 ChkShowFixed 设 IsChecked="True"，
             // 这里只需 != false（null 三态也按显示算）。
-            RenderSafetyOverlay(got, ChkShowFixed.IsChecked != false);
+            RenderSafetyOverlay(got);
 
             // 修正后的轨迹自动落盘（点云同名 + 模拟平台 JSON）。
             // 放在渲染之后：导出失败不影响已经算出来的结论展示。
@@ -3813,7 +4083,7 @@ namespace SprayTrajViewer
                 $"tilt(mean/p95/max)={sum.tiltMeanDeg:F1}/{sum.tiltP95Deg:F1}/{sum.tiltMaxDeg:F1} " +
                 $"tilted={sum.tiltedPoints} reverted={sum.poseReverted} standoffErr={sum.standoffMaxErrMm:E2} " +
                 $"baseAuto={sum.baseAuto} cloudPts={sum.cloudPoints} l0={sum.l0Issues} " +
-                $"threads={p.threads} voxel={p.voxelMm:F1} model={SafetyModelId(model)} bent={bentGun} roll={gunRoll:G} elapsed={sw.ElapsedMilliseconds}ms");
+                $"threads={p.threads} voxel={p.voxelMm:F1} model={SafetyModelId(model)} bent={bentGun || model == RobotSafetyModel.CgxiG9Bent} roll={gunRoll:G} elapsed={sw.ElapsedMilliseconds}ms");
         }
 
         void ShowSafetyCard(string verdict, Color color, string cost, string body)
@@ -3837,7 +4107,7 @@ namespace SprayTrajViewer
         ///   黄（小）   喷角 / 奇异 / 倾角跳变 —— 趋势性指标，成百上千个点，
         ///              抽稀到 ≤400 个只为"告诉你在哪一段"，具体数量看结论卡
         /// </summary>
-        void RenderSafetyOverlay(RobotSafetyPoint[] arr, bool showFixed)
+        void RenderSafetyOverlay(RobotSafetyPoint[] arr)
         {
             if (arr.Length == 0 && _motionProfile.Length != 0) SetMotionProfile(Array.Empty<RobotMotionPoint>());
             foreach (var v in _riskVisuals) Viewport.Children.Remove(v);
@@ -3904,7 +4174,7 @@ namespace SprayTrajViewer
             // 可执行掩码：被过滤的喷涂线画成暗灰，不画进绿色喷涂线。
             var drawOk = BuildExecutableMask(arr);
             double dStepDbg = 0.0;
-            if (showFixed && arr.Length > 1)
+            if (arr.Length > 1)
             {
                 for (int i = 1; i < arr.Length; i++)
                 {
@@ -3987,7 +4257,7 @@ namespace SprayTrajViewer
                 $" 空移={(_fixedMoveVisual?.Points.Count ?? 0) / 2}" +
                 $" 过渡={(_fixedTransVisual?.Points.Count ?? 0) / 2}" +
                 $" 过滤={droppedPts.Count / 2}" +
-                $" · showFixed={showFixed} arrLen={arr.Length} 收集喷={sprayPts.Count / 2} 空={movePts.Count / 2} max步={dStepDbg:F1}");
+                $" · showFixed={ChkShowFixed.IsChecked} arrLen={arr.Length} 收集喷={sprayPts.Count / 2} 空={movePts.Count / 2} max步={dStepDbg:F1}");
         }
 
         /// <summary>当前加载的 SprayTraj.dll 的构建时间（旧库没有这个导出 → 明确告诉用户）。</summary>
@@ -4202,7 +4472,6 @@ namespace SprayTrajViewer
             if ((v & RobotSafetyRule.NearSingular) != 0) parts.Add("NEAR_SINGULAR");
             if ((v & RobotSafetyRule.TiltJump) != 0) parts.Add("TILT_JUMP");
             if ((v & RobotSafetyRule.StepJump) != 0) parts.Add("STEP_JUMP");
-            if ((v & RobotSafetyRule.AimMiss) != 0) parts.Add("AIM_MISS");
             return string.Join("|", parts);
         }
 
@@ -4926,6 +5195,13 @@ namespace SprayTrajViewer
             // 那时 x:Name 字段还没连上、Viewport 也还没创建（它在本文件靠后的位置）。
             // 少了这道判断，启动直接 NullReferenceException（TargetInvocationException 包着，看不出真因）。
             if (Viewport == null || ChkShowTraj == null || ChkShowMove == null) return;
+            if (_facePreviewMove != null)
+            {
+                bool showFaceMove = IsFacePreviewActive && ChkShowMove.IsChecked == true;
+                bool inTree = Viewport.Children.Contains(_facePreviewMove);
+                if (showFaceMove && !inTree) Viewport.Children.Add(_facePreviewMove);
+                else if (!showFaceMove && inTree) Viewport.Children.Remove(_facePreviewMove);
+            }
             bool show = !IsFacePreviewActive && ChkShowTraj.IsChecked.GetValueOrDefault(true);
             // 空移段可以单独关掉：只想看"真正喷涂的那几行"时，蓝线会挡视线
             bool showMove = show && ChkShowMove.IsChecked.GetValueOrDefault(true);

@@ -434,6 +434,20 @@ const JointDef kG20Joints[6] = {
     {"J6",  124.2, 0.0, 134.2,  1.0, 0.0, 0.0, -360.0, 360.0},
 };
 
+// G9 / R9-155S2-W：零位和各轴 +10° 的 cr_kineForward 零工具位姿。
+// 对每轴取 ΔT = FK(+10°)·FK(0)⁻¹，旋转部分给出正向轴 a，平移满足 t=(I−R)c。
+// 将 CAD 关节中心投影到测出的轴线上，相邻中心作差即下表偏置。J6 中心取法兰原点。
+// 轴向和偏置都用控制器基座坐标表达，在零位时所有关节坐标系与基座平行。
+// 原始旋转向量与独立混合姿态见 cpp/_regress/g9_kinematics_check.cpp。
+const JointDef kG9Joints[6] = {
+    {"J1",  0.0,          0.0,         164.3,          0.0,          0.0,          1.0,         -360.0, 360.0},
+    {"J2", -0.252347291, -176.599945368,  0.098225626,  0.0,         -0.999999845,  0.000556187, -360.0, 360.0},
+    {"J3",  3.880156627,  135.983700313,714.203250093, -0.004772783, -0.999987028,  0.001778794, -165.0, 165.0},
+    {"J4",  3.195743623,  -0.051830059, 669.766554185, -0.010092891, -0.999948787,  0.000746935, -360.0, 360.0},
+    {"J5", -2.661815306, -116.134773783,115.997786577, -0.015971378,  0.000828730,  0.999872106, -360.0, 360.0},
+    {"J6",  0.527462228, -106.497444832,  1.550475842,  0.007188442, -0.999971417,  0.002343288, -360.0, 360.0},
+};
+
 struct SafetyModel {
     const JointDef* joints;
     double reach;
@@ -443,6 +457,7 @@ struct SafetyModel {
     double roughWristReach;
     bool densoWrist;
     bool bentGun = false;
+    bool numericalIk = false;
     Pose elbowMount{};
     Pose gunMount{};
     Pose wristGunMount{};
@@ -456,6 +471,26 @@ const SafetyModel kG20{kG20Joints, 1800.0,
     poseRot(V3(0, 1, 0), 90.0 * kDeg),
     V3(0, 0, kG20Joints[0].oz), kG20Joints[5].ox,
     kG20Joints[1].ox + kG20Joints[2].oz + kG20Joints[3].oz + kG20Joints[4].ox + kG20Joints[5].oz, false};
+const SafetyModel kG9 = [] {
+    const V3 rotationVector(89.86652068313323, -0.3943897641927137, 1.0428224207462302);
+    const JointDef* j = kG9Joints;
+    const V3 axis6 = unit(V3(j[5].ax, j[5].ay, j[5].az));
+    const V3 offset6(j[5].ox, j[5].oy, j[5].oz);
+    const double wristOffset = dot(offset6, axis6);  // 控制器法兰 +Z 与 J6 正向同轴
+    V3 remaining = offset6 - axis6 * wristOffset;
+    double bound = 0.0;
+    // 沿关节轴的分量不会随该轴转动，可并入上一节；垂直分量的长度计入上界。
+    for (int i = 4; i > 0; --i) {
+        const V3 axis = unit(V3(j[i].ax, j[i].ay, j[i].az));
+        const V3 axial = axis * dot(remaining, axis);
+        bound += norm(remaining - axial);
+        remaining = V3(j[i].ox, j[i].oy, j[i].oz) + axial;
+    }
+    SafetyModel m{j, 1500.0, poseRot(rotationVector, norm(rotationVector) * kDeg),
+        V3(0, 0, j[0].oz), wristOffset, bound + norm(remaining), false};
+    m.numericalIk = true;
+    return m;
+}();
 // DensoArmKine CGXiG20 默认折弯枪：-Y 旋转 90°，枪长从折点起量。
 const SafetyModel kG20Bent = [] {
     SafetyModel m = kG20;
@@ -465,6 +500,18 @@ const SafetyModel kG20Bent = [] {
     m.wristGunMount = poseMul(m.flangeMount, m.gunMount);
     m.wristOffset = 0.0;
     m.roughWristReach += kG20Joints[5].ox + norm(m.elbowMount.t);
+    return m;
+}();
+// SprayVisionSimple G9TcpCalibration：现场 TCP_2，姿态是法兰系旋转向量（度）。
+const SafetyModel kG9Bent = [] {
+    SafetyModel m = kG9;
+    m.bentGun = true;
+    const V3 tip(8.37327, 416.703, 11.1597);
+    const V3 rotationVector(-90.169, 0.396144, -1.2376);
+    m.gunMount = poseRot(rotationVector, norm(rotationVector) * kDeg);
+    // 从 TCP 沿标定的喷轴回退枪身长度，得到碰撞模型的折点。
+    m.gunMount.t = tip - m.gunMount.R.col(2) * RS_G9_TCP2_BARREL_MM;
+    m.elbowMount.t = m.gunMount.t;
     return m;
 }();
 constexpr double kDefaultToolLen = 150.0;
@@ -758,6 +805,17 @@ inline double jointDist2(const double a[6], const double b[6]) {
     return s;
 }
 
+void wrapJointsNear(double theta[6], const double reference[6], const SafetyModel& model) {
+    for (int i = 0; i < 6; ++i) {
+        const JointDef& joint = model.joints[i];
+        const double lo = std::ceil((joint.lo - theta[i]) / 360.0 - 1e-12);
+        const double hi = std::floor((joint.hi - theta[i]) / 360.0 + 1e-12);
+        const double nearest = std::round((reference[i] - theta[i]) / 360.0);
+        if (lo <= hi) theta[i] += 360.0 * clampd(nearest, lo, hi);
+        else theta[i] = std::remainder(theta[i], 360.0);
+    }
+}
+
 inline double maxJointDelta(const double a[6], const double b[6]) {
     double m = 0.0;
     for (int i = 0; i < 6; ++i) m = std::max(m, std::fabs(a[i] - b[i]));
@@ -835,13 +893,7 @@ IkSol ikG20(const V3& target, const M3& rotation, double toolLen, const double* 
                     std::atan2(forearm * std::sin(q3), upper + forearm * std::cos(q3));
                 IkSol trial{{q1 * kRad, q2 * kRad, q3 * kRad, (pitch - q2 - q3) * kRad,
                              q5 * kRad, q6 * kRad}};
-                for (int i = 0; i < 6; ++i) {
-                    const double lo = std::ceil((j[i].lo - trial.theta[i]) / 360.0 - 1e-12);
-                    const double hi = std::floor((j[i].hi - trial.theta[i]) / 360.0 + 1e-12);
-                    const double nearest = std::round((reference[i] - trial.theta[i]) / 360.0);
-                    if (lo <= hi) trial.theta[i] += 360.0 * clampd(nearest, lo, hi);
-                    else trial.theta[i] = std::remainder(trial.theta[i], 360.0);
-                }
+                wrapJointsNear(trial.theta, reference, model);
                 const double distance = jointDist2(trial.theta, reference);
                 trial.over = overLimit(trial.theta, model);
                 if (best.ok && (trial.over != best.over ? trial.over : distance >= bestDistance)) continue;
@@ -883,6 +935,48 @@ IkSol ikG20(const V3& target, const M3& rotation, double toolLen, const double* 
 }
 IkSol ik(const V3& pTarget, const M3& RTarget, double toolLen, const double* seed,
          const SafetyModel& model) {
+    if (model.numericalIk) {
+        if (g_prof.on) ++g_prof.ik;
+        V3 tcpFromWrist(0, 0, toolLen + model.wristOffset);
+        if (model.bentGun) {
+            const V3 elbowFromWrist = model.elbowMount.t + V3(0, 0, model.wristOffset);
+            tcpFromWrist = V3(0, 0, toolLen) + m3mul(m3T(model.gunMount.R), elbowFromWrist);
+        }
+        const V3 wrist = pTarget - m3mul(RTarget, tcpFromWrist);
+        // 纳入 ikOnce 的 0.5 mm / 0.5° 兜底容差，避免提前排除边界解。
+        if (norm(wrist - model.shoulderCenter) > model.roughWristReach + 0.5
+            + norm(tcpFromWrist) * 0.5 * kDeg)
+            return IkSol{};
+        const double zero[6] = {};
+        const double* reference = seed ? seed : zero;
+        auto solve = [&](const double initial[6]) {
+            if (g_prof.on) ++g_prof.ikOnceN;
+            IkSol s = ikOnce(pTarget, RTarget, toolLen, initial, model);
+            if (s.ok) {
+                wrapJointsNear(s.theta, reference, model);
+                s.over = overLimit(s.theta, model);
+                s.margin = limitMarginMin(s.theta, model);
+            }
+            return s;
+        };
+        auto valid = [](const IkSol& s) {
+            return s.ok && s.posErr < kIkValidPosMM && s.rotErrDeg < kIkValidRotDeg && !s.over;
+        };
+        IkSol best;
+        bool hasBest = false;
+        if (seed) {
+            IkSol s = solve(seed);
+            if (valid(s)) return s;
+            best = s;
+            hasBest = true;
+        }
+        for (const auto& fixed : kSeeds) {
+            IkSol s = solve(fixed);
+            if (valid(s)) return s;
+            if (!hasBest || rankCmp(s, best) < 0) { best = s; hasBest = true; }
+        }
+        return best;
+    }
     if (!model.densoWrist) {
         if (g_prof.on) ++g_prof.ik;
         return ikG20(pTarget, RTarget, toolLen, seed, model);
@@ -1489,6 +1583,8 @@ struct Params {
     // 平放面倾角方向（基座系）：0=不指定（按法向自动选 ±X）；+1=往基座 +X 倾；−1=往基座 −X 倾。
     // 只在基座位姿已知时生效，见 impl 里对 tiltRefW 的赋值。
     double tiltSideX = 0.0;
+    // 倾角基准轴的选取（见 RobotSafetyParams::tiltRefMode）。0 = 自动（历史口径，基座 ±X）。
+    int tiltRefMode = 0;
 };
 
 struct PR {
@@ -2289,6 +2385,7 @@ RobotSafetyParams robot_safety_default_params(void) {
     p.threads = 1;           // 默认单线程：结果可复现，便于对拍/回归
     p.azMode = 0;            // 默认「按站位逐行择优」；1 = 只用向上（旧口径）
     p.fastPose = 0;          // 默认完整搜索；1 = 单次逆解（见 fastPose 注释）
+    p.tiltRefMode = 0;       // 倾角基准：0 = 自动（基座 ±X，历史口径）；6 = 基座→工件
     return p;
 }
 
@@ -2399,11 +2496,16 @@ static RobotSafetyResult robot_safety_check_impl(const SprayTrajPoint* pts, int 
     if (!pts || n <= 0) return fail("轨迹为空");
     if (!cloudXyz || cloudCount <= 0) return fail("点云为空");
 
-    if (modelId != RS_MODEL_VS087 && modelId != RS_MODEL_CGXI_G20 && modelId != RS_MODEL_CGXI_G20_BENT)
+    if (modelId != RS_MODEL_VS087 && modelId != RS_MODEL_CGXI_G20 &&
+        modelId != RS_MODEL_CGXI_G20_BENT && modelId != RS_MODEL_CGXI_G9 &&
+        modelId != RS_MODEL_CGXI_G9_BENT)
         return fail("未知安全评估机型");
     Params p;
     p.model = modelId == RS_MODEL_CGXI_G20_BENT ? &kG20Bent :
-              modelId == RS_MODEL_CGXI_G20 ? &kG20 : &kVs087;
+              modelId == RS_MODEL_CGXI_G20 ? &kG20 :
+              modelId == RS_MODEL_CGXI_G9_BENT ? &kG9Bent :
+              modelId == RS_MODEL_CGXI_G9 ? &kG9 : &kVs087;
+    bool usePlannedAxis = false;
     {
         const RobotSafetyParams d = robot_safety_default_params();
         const RobotSafetyParams& s = paramsIn ? *paramsIn : d;
@@ -2412,7 +2514,8 @@ static RobotSafetyResult robot_safety_check_impl(const SprayTrajPoint* pts, int 
         // 0 是合法值（只要不穿透）；负数才回落到默认 2mm。
         p.hardClearance = s.hardClearance >= 0 ? s.hardClearance : d.hardClearance;
         p.search = s.search > 0 ? s.search : d.search;
-        p.toolLen = s.toolLen > 0 ? s.toolLen : d.toolLen;
+        p.toolLen = modelId == RS_MODEL_CGXI_G9_BENT ? RS_G9_TCP2_BARREL_MM :
+            (s.toolLen > 0 ? s.toolLen : d.toolLen);
         p.tiltNonUpDeg = s.tiltNonUpDeg >= 0 ? s.tiltNonUpDeg : d.tiltNonUpDeg;
         p.upThresholdDeg = s.upThresholdDeg > 0 ? s.upThresholdDeg : d.upThresholdDeg;
         p.tiltMaxDeg = s.tiltMaxDeg > 0 ? s.tiltMaxDeg : d.tiltMaxDeg;
@@ -2436,13 +2539,22 @@ static RobotSafetyResult robot_safety_check_impl(const SprayTrajPoint* pts, int 
         p.tiltPerPoint = (s.fastPose & RS_POSE_TILT_PERP) != 0;
         p.tiltJ5 = p.model->densoWrist && (s.fastPose & RS_POSE_TILT_J5) != 0;
         p.tiltSideX = s.tiltSideX;
+        // 越界值一律当 0（自动）：C# 侧零初始化结构传进来就是 0，行为必须与旧版一致。
+        p.tiltRefMode = (s.tiltRefMode >= 0 && s.tiltRefMode <= 6) ? s.tiltRefMode : 0;
         p.geometryFirst = (s.fastPose & RS_POSE_GEOMETRY_FIRST) != 0;
         p.reachAssist = (s.fastPose & RS_POSE_REACH_ASSIST) != 0;
         p.shapeShift = (s.fastPose & RS_POSE_SHAPE_SHIFT) != 0;
+        usePlannedAxis = p.geometryFirst && (s.fastPose & RS_POSE_USE_PLANNED_AXIS) != 0;
+        if (usePlannedAxis) {
+            p.tiltNonUpDeg = 0.0;
+            p.tiltPerPoint = true;
+            p.reachAssist = false;
+            p.shapeShift = false;
+        }
     }
     if (!std::isfinite(rollDeg) || std::fabs(rollDeg) > 180.0 ||
         (rollDeg != 0.0 && (!p.geometryFirst || !p.requireReach || p.model->densoWrist)))
-        return fail("滚转试验要求 G20 几何优先模式及机器人复核，角度范围 ±180°");
+        return fail("滚转试验要求长广溪机型、几何优先模式及机器人复核，角度范围 ±180°");
     if (!std::isfinite(cornerWindow) || cornerWindow < 0.0 ||
         (cornerWindow > 0.0 && (!p.geometryFirst || !std::isfinite(outputSpacing) || outputSpacing < 0.5)))
         return fail("转角平滑要求几何优先模式，且输出点距至少 0.5 mm");
@@ -2562,43 +2674,66 @@ static RobotSafetyResult robot_safety_check_impl(const SprayTrajPoint* pts, int 
             std::fprintf(stderr, "[safety] 竖直向上取基座 +Z = (%.3f,%.3f,%.3f)（点云系）\n",
                          p.upW.x, p.upW.y, p.upW.z);
     }
-    // ---- 倾角基准：基座 ±X（"基座 → 工件"那条轴线），**不是**重力 +Z。
-    // 上文 p.upW 仍是重力向上（抬枪、判"下方"要用），两者从此分家。
-    //
-    // 为什么默认就必须是 ±X：安全层是在基座系里算的，"枪正对工件"这个正方向在基座系里
-    // 就是 X 轴（工件在基座 +X 方向、挂在前面）。拿重力 +Z 当基准等于问"枪是否朝上"，
-    // 而工件是立着挂的、枪是横着打的，两者天然差 90° —— 每个点都会被判成"竖直侧壁"，
-    // 一律给满 tiltNonUpDeg，整条轨迹被扳歪（实测枪轴从 [0.999,0.010,-0.033] 扳到
-    // [0.509,0.005,-0.861]，与 +X 差 59.4°，轨迹整体下坠）。
-    //
-    // 符号（+X 还是 −X）：取与主法向更"同向"的那一侧，使"正对"落在 0° 而不是 180°。
-    //   工件挂在基座 +X 侧时主法向≈+X，选 +X → α≈0 → 倾角 0，正对，符合预期；
-    //   若某件主面朝 −X（背面朝基座），选 −X → 同样 α≈0，不会被误判成"背离"（c<−0.7 归零）。
-    // tiltSideX 非 0 时按用户强制，不自动判。
-    p.tiltRefW = p.upW;
-    if (basePose16) {
-        V3 ax = unit(base.R.col(0));
-        double side = 1.0;
-        if (std::fabs(p.tiltSideX) > 1e-9) {
-            side = (p.tiltSideX > 0 ? 1.0 : -1.0);
-        } else if (dot(nMean, ax) < 0.0) {
-            // 主法向朝 −X：基准跟着翻，否则 α 会算成 180°−ε 而命中 c<−0.7 归零
-            side = -1.0;
-        }
-        p.tiltRefW = ax * side;
-        if (std::getenv("RS_DBG_UP"))
-            std::fprintf(stderr, "[safety] 倾角基准 = 基座 %cX = (%.3f,%.3f,%.3f)（点云系）"
-                                 " %s；重力向上 = (%.3f,%.3f,%.3f)\n",
-                         side > 0 ? '+' : '-', p.tiltRefW.x, p.tiltRefW.y, p.tiltRefW.z,
-                         std::fabs(p.tiltSideX) > 1e-9 ? "用户强制" : "按主法向自动选侧",
-                         p.upW.x, p.upW.y, p.upW.z);
-    } else {
-        // 没有基座位姿时退回重力向上：自动假设的基座是猜的，不能拿它的 X 轴当标定。
+    // ---- 倾角基准：默认基座 ±X（"基座 → 工件"那条轴线），**不是**重力 +Z。
+    // 可用 Params::tiltRefMode 显式换轴（+X/−X/+Y/−Y/重力/基座→工件），见头文件取值表。
+    {
+        const char* refTag = "自动(基座 ±X)";
         p.tiltRefW = p.upW;
-        if (std::getenv("RS_DBG_UP"))
-            std::fprintf(stderr, "[safety] 无基座位姿，倾角基准退回重力向上 = (%.3f,%.3f,%.3f)\n",
-                         p.tiltRefW.x, p.tiltRefW.y, p.tiltRefW.z);
+        if (basePose16) {
+            V3 ax = unit(base.R.col(0));       // 基座 +X（点云系）
+            V3 ay = unit(base.R.col(1));       // 基座 +Y（点云系）
+            switch (p.tiltRefMode) {
+                case 1: p.tiltRefW = ax;          refTag = "基座 +X(强制)"; break;
+                case 2: p.tiltRefW = ax * (-1.0);  refTag = "基座 −X(强制)"; break;
+                case 3: p.tiltRefW = ay;          refTag = "基座 +Y(强制)"; break;
+                case 4: p.tiltRefW = ay * (-1.0);  refTag = "基座 −Y(强制)"; break;
+                case 5: p.tiltRefW = p.upW;        refTag = "重力向上(指定)"; break;
+                case 6: {
+                    // 基座→工件：点云质心在基座系的**水平**投影方向。自动适配摆放，
+                    // 不依赖"工件挂在 +X"这条 DENSO 布置假设。
+                    V3 d  = cloud.centroid - base.t;
+                    V3 cb = V3(dot(base.R.col(0), d), dot(base.R.col(1), d), dot(base.R.col(2), d));
+                    double hl = std::sqrt(cb.x * cb.x + cb.y * cb.y);
+                    if (hl > 1.0) {
+                        V3 u = V3(cb.x / hl, cb.y / hl, 0.0);   // 基座系里的水平方向
+                        p.tiltRefW = unit(base.R.col(0) * u.x + base.R.col(1) * u.y);
+                        refTag = "基座→工件(质心水平投影)";
+                    } else {
+                        // 工件几乎在基座正上方：水平方向无定义，退回 ±X 自动选侧
+                        double side = (std::fabs(p.tiltSideX) > 1e-9) ? (p.tiltSideX > 0 ? 1.0 : -1.0)
+                                     : (dot(nMean, ax) < 0.0 ? -1.0 : 1.0);
+                        p.tiltRefW = ax * side;
+                        refTag = "自动(基座 ±X)· 质心水平距<1mm 退回";
+                    }
+                    break;
+                }
+                default: {
+                    double side = 1.0;
+                    if (std::fabs(p.tiltSideX) > 1e-9) side = (p.tiltSideX > 0 ? 1.0 : -1.0);
+                    else if (dot(nMean, ax) < 0.0) side = -1.0;
+                    p.tiltRefW = ax * side;
+                    refTag = side > 0 ? "自动(基座 +X)" : "自动(基座 −X)";
+                    break;
+                }
+            }
+        } else {
+            // 没有基座位姿：只有"重力向上"有定义；自动假设的基座是猜的，不能拿它的 X/Y 当标定。
+            p.tiltRefW = p.upW;
+            refTag = (p.tiltRefMode == 5) ? "重力向上(指定)" : "重力向上(无基座位姿,退回)";
+        }
+        p.tiltRefW = unit(p.tiltRefW);
+        // 这一行**无条件**打。基准轴决定 α、α 决定倾角，过去只有 RS_DBG_UP=1 才看得见，
+        // 结果就是"倾角怎么调都不对"却查不到是谁的锅。顺带给出主法向的 α，
+        // 等于直接告诉你这件的主面在该基准下会被要求倾多少度。
+        const double aMean = std::acos(std::max(-1.0, std::min(1.0, dot(nMean, p.tiltRefW)))) * kRad;
+        std::fprintf(stderr,
+                     "[safety] 倾角基准 = %s · (%.3f,%.3f,%.3f)（点云系）· 主法向 α=%.1f°"
+                     " · 重力向上 = (%.3f,%.3f,%.3f)\n",
+                     refTag, p.tiltRefW.x, p.tiltRefW.y, p.tiltRefW.z, aMean,
+                     p.upW.x, p.upW.y, p.upW.z);
     }
+    // 注意 p.upW 仍是重力向上（抬枪、判"下方"、平放面扳向要用），与 tiltRefW 从此分家：
+    // upW 回答"哪边是上"，tiltRefW 回答"枪朝哪算正对"。合成一个量必然错一半。
 
     Evaluator ev(cloud, base, p);
 
@@ -3600,6 +3735,11 @@ static RobotSafetyResult robot_safety_check_impl(const SprayTrajPoint* pts, int 
             V3 nrm = t.normal(i);
             double tilt = finalTilt[i];
             double az = azAt(i);
+            if (usePlannedAxis) {
+                results[i] = evalGeometryPose(i, nrm, 0.0, 0.0);
+                hasResult[i] = 1;
+                continue;
+            }
             if (p.geometryFirst) {
                 const bool spray = t.spray[i] != 0;
                 const V3 normal = fixedFace && spray && rowOf[i] >= 0
@@ -5091,7 +5231,7 @@ static RobotSafetyResult robot_safety_check_impl(const SprayTrajPoint* pts, int 
     const double thrStep = std::max(15.0, 3.0 * medGap);
 
     const double thrTilt = p.geometryFirst ? p.tiltRateDeg : std::max(3.0 * p.tiltRateDeg, 10.0);
-    if (p.geometryFirst && p.tiltPerPoint && thrTilt > 0.0) {
+    if (p.geometryFirst && p.tiltPerPoint && !usePlannedAxis && thrTilt > 0.0) {
         // 从两侧预摆枪轴，目标点前后都能分担姿态变化。
         for (int step : {-1, 1}) {
             for (int i = step < 0 ? n - 2 : 1; i >= 0 && i < n; i += step) {
@@ -5130,27 +5270,29 @@ static RobotSafetyResult robot_safety_check_impl(const SprayTrajPoint* pts, int 
         struct Candidate {
             V3 gun;
             double cost = 1e300;
+            bool executable = false;
         };
-        constexpr int steps = 24;
-        constexpr int count = 1 + 3 * steps;
+        // Each candidate runs IK. Keep the dense grid for the analytic
+        // solvers and use a coarser grid for the numerical G9 solver.
+        constexpr int maxSteps = 24;
+        constexpr int maxCount = 1 + 3 * maxSteps;
+        const int steps = p.model->numericalIk ? 6 : maxSteps;
+        const int count = 1 + 3 * steps;
         constexpr double blockedCost = 1e5;
-        using Candidates = std::array<Candidate, count>;
-        using Costs = std::array<double, count>;
-        using Parents = std::array<int, count>;
+        using Candidates = std::array<Candidate, maxCount>;
+        using Costs = std::array<double, maxCount>;
+        using Parents = std::array<int, maxCount>;
 
         // 所有候选共用同一输入 TCP，搜索只调整枪轴方向。
         std::vector<Candidates> options(n);
         std::vector<Parents> parents(n);
-        std::array<std::array<double, 6>, count> seeds{};
-        std::array<bool, count> seedOk{};
-        Costs previous;
-        previous.fill(1e300);
-        int canRepair = 0;
+        std::vector<V3> nominalAxes(n);
+        std::vector<unsigned char> nominalSolved(n, 0);
         V3 nominalX;
         for (int i = 0; i < n; ++i) {
             const PR& nominal = results[i];
             nominalX = exportedToolFrame(reachEval.toBaseV(nominal.gun), i > 0 ? &nominalX : nullptr).col(0);
-            const bool spray = t.spray[i] != 0;
+            nominalAxes[i] = nominalX;
             const V3 raw = t.gun[i];
             const V3 radial = unit(t.pos[i] - shoulder);
             V3 lateral = radial - raw * dot(radial, raw);
@@ -5165,45 +5307,81 @@ static RobotSafetyResult robot_safety_check_impl(const SprayTrajPoint* pts, int 
                 unit(center + lateralPull * 0.5 + sidePull),
                 unit(center + lateralPull * 0.5 - sidePull)}};
 
-            const bool nominalAims = !spray || aimHits(t.pos[i], nominal.gun);
-            bool nominalSolved = false, repairable = false;
             Candidates& row = options[i];
             for (int j = 0; j < count; ++j) {
-                const V3 gun = j == 0 ? nominal.gun : turnToward(nominal.gun,
+                row[j].gun = j == 0 ? nominal.gun : turnToward(nominal.gun,
                     goals[(j - 1) / steps], ((j - 1) % steps + 1) / double(steps));
+            }
+        }
+
+        auto evaluateLane = [&](int j) {
+            std::array<double, 6> seed{};
+            bool seedOk = false;
+            for (int i = 0; i < n; ++i) {
+                auto& candidate = options[i][j];
+                const V3 gun = candidate.gun;
+                const V3 raw = t.gun[i];
+                const bool spray = t.spray[i] != 0;
                 const double angle = angleBetweenDeg(gun, raw);
                 if (j != 0 && (tiltLimit <= 0.0 || angle > tiltLimit + 1e-8 ||
                                (spray && !aimHits(t.pos[i], gun)))) continue;
                 const V3 face = t.pos[i] + gun * p.standoff;
                 PR trial;
-                const bool solved = reachEval.eval(face, -gun, &nominalX,
-                    seedOk[j] ? seeds[j].data() : nullptr, angle, 0.0, true, trial);
-                if (j == 0) nominalSolved = solved;
+                const bool solved = reachEval.eval(face, -gun, &nominalAxes[i],
+                    seedOk ? seed.data() : nullptr, angle, 0.0, true, trial);
+                if (j == 0) nominalSolved[i] = solved;
                 if (solved) {
-                    std::copy_n(trial.theta, 6, seeds[j].data());
-                    seedOk[j] = !trial.over;
+                    std::copy_n(trial.theta, 6, seed.data());
+                    seedOk = !trial.over;
                 }
                 const bool executable = solved && hardOk(trial, robotParams);
                 if (j != 0 && !executable) {
-                    if (solved || nominalSolved) continue;
+                    if (solved || nominalSolved[i]) continue;
                     PR toolOnly;
                     evTool.eval(face, -gun, nullptr, nullptr, angle, 0.0, false, toolOnly);
                     if (toolOnly.clrTool < p.hardClearance) continue;
                 }
-                repairable |= !nominalSolved && executable;
-                const double change = angleBetweenDeg(gun, nominal.gun);
+                candidate.executable = executable;
+                const double change = angleBetweenDeg(gun, results[i].gun);
                 const double lowMargin = executable ? std::max(0.0, 5.0 - trial.margin) : 0.0;
-                const double aimPenalty = j == 0 && !nominalAims ? 2000.0 : 0.0;
-                row[j] = {gun, change * change + 4.0 * lowMargin * lowMargin + aimPenalty
-                             + (executable ? 0.0 : blockedCost)};
+                const double aimPenalty = j == 0 && spray && !aimHits(t.pos[i], gun) ? 2000.0 : 0.0;
+                candidate.cost = change * change + 4.0 * lowMargin * lowMargin + aimPenalty
+                                 + (executable ? 0.0 : blockedCost);
             }
-            if (repairable) ++canRepair;
+        };
 
+        // 候选之间不共享 IK 种子。先算名义姿态，再分发其余方向，每个方向仍按原点序
+        // 继承自己的上一点关节解。动态规划在全部分数齐备后按原顺序做。
+        evaluateLane(0);
+        const int laneWorkers = p.model->numericalIk && n >= 64
+            ? std::min(nThreads, count - 1) : 1;
+        if (laneWorkers <= 1) {
+            for (int j = 1; j < count; ++j) evaluateLane(j);
+        } else {
+            std::atomic<int> nextLane{1};
+            auto runLanes = [&] {
+                for (int j; (j = nextLane.fetch_add(1, std::memory_order_relaxed)) < count;)
+                    evaluateLane(j);
+            };
+            std::vector<std::future<void>> workers;
+            for (int k = 1; k < laneWorkers; ++k)
+                workers.push_back(std::async(std::launch::async, runLanes));
+            runLanes();
+            for (auto& worker : workers) worker.get();
+        }
+
+        Costs previous;
+        previous.fill(1e300);
+        int canRepair = 0;
+        for (int i = 0; i < n; ++i) {
+            const Candidates& row = options[i];
+            if (!nominalSolved[i] && std::any_of(row.begin()+1, row.begin()+count,
+                [](const Candidate& c){ return c.executable; })) ++canRepair;
             Costs costs;
             costs.fill(1e300);
             parents[i].fill(-1);
             const double edgeLimit = i > 0
-                ? std::max(thrTilt, angleBetweenDeg(results[i - 1].gun, nominal.gun)) : 0.0;
+                ? std::max(thrTilt, angleBetweenDeg(results[i - 1].gun, results[i].gun)) : 0.0;
             const double minDot = std::cos(edgeLimit * kDeg) - 1e-10;
             for (int j = 0; j < count; ++j) {
                 if (row[j].cost >= 1e300) continue;
@@ -5224,7 +5402,7 @@ static RobotSafetyResult robot_safety_check_impl(const SprayTrajPoint* pts, int 
         }
 
         int corrected = 0;
-        int chosen = int(std::min_element(previous.begin(), previous.end()) - previous.begin());
+        int chosen = int(std::min_element(previous.begin(), previous.begin() + count) - previous.begin());
         for (int i = n - 1; i >= 0; --i) {
             if (chosen != 0) {
                 if (unassisted.empty()) unassisted = results;
@@ -5556,7 +5734,13 @@ static RobotSafetyResult robot_safety_check_impl(const SprayTrajPoint* pts, int 
         // 枪轴在原点云上重新找落点，同时受喷距、喷角和相邻转角限制。
         const double tiltLimit = std::min(maxAimAngle, p.tiltMaxDeg);
         const V3 shoulder = evTool.toCloudP(p.model->shoulderCenter);
-        const double wristOffset = p.toolLen + p.model->wristOffset;
+        // 候选筛选只有枪轴，使用轴向投影；最终位姿由完整 TCP 变换复核。
+        const bool g9Bent = p.model == &kG9Bent;
+        const V3 elbowFromWrist = g9Bent
+            ? p.model->elbowMount.t + V3(0, 0, p.model->wristOffset) : V3();
+        const V3 gunAxis = g9Bent ? p.model->gunMount.R.col(2) : V3(0, 0, 1);
+        const double wristOffset = p.toolLen +
+            (g9Bent ? dot(elbowFromWrist, gunAxis) : p.model->wristOffset);
         auto blocked = [](const PR& pose) { return !pose.ikOk || pose.margin < 0.0; };
         V3 meanGun, pull, center;
         int sprayCount = 0;
@@ -5619,7 +5803,8 @@ static RobotSafetyResult robot_safety_check_impl(const SprayTrajPoint* pts, int 
             auto moveTcp = [&](const Shift& trial, int i) {
                 return emit[i].pos + (emit[i].pos - center) * (trial.scale - 1.0) + trial.offset;
             };
-            const double roughReach = p.model->roughWristReach;
+            const double roughReach = p.model->roughWristReach +
+                norm(elbowFromWrist - gunAxis * dot(elbowFromWrist, gunAxis));
             for (int az = 0; az < 12; ++az) {
                 const double a = az * kPi / 6.0;
                 const V3 dir = side * std::cos(a) + across * std::sin(a);
@@ -5964,8 +6149,9 @@ static RobotSafetyResult robot_safety_check_impl(const SprayTrajPoint* pts, int 
                 q.clrTool < std::min(p.hardClearance, old.clrTool) - 1e-6;
         };
         auto worsensAxisJump = [&](const PR& a, const PR& b, int srcA, int srcB) {
-            return thrTilt > 0.0 && angleBetweenDeg(a.gun, b.gun) >
-                std::max(thrTilt, angleBetweenDeg(emit[srcA].gun, emit[srcB].gun)) + 1e-6;
+            const double limit = usePlannedAxis ? thrTilt :
+                std::max(thrTilt, angleBetweenDeg(emit[srcA].gun, emit[srcB].gun));
+            return thrTilt > 0.0 && angleBetweenDeg(a.gun, b.gun) > limit + 1e-6;
         };
         auto geometryPasses = [&](const std::vector<CornerPoint>& run) {
             std::vector<PR> checked;
@@ -6067,8 +6253,6 @@ static RobotSafetyResult robot_safety_check_impl(const SprayTrajPoint* pts, int 
         }
     }
     g_prof.mark("安全转角");
-    for (const PR& pr : emit)
-        if (pr.viol & RS_VIOL_AIM_MISS) ++R.aimMissPoints;
     const int nOut = (int)emit.size();
     if (g_prof.on && (densifiedSegs || densifyGiveUp || dupDropped)) {
         std::fprintf(stderr,
@@ -6122,7 +6306,8 @@ static RobotSafetyResult robot_safety_check_impl(const SprayTrajPoint* pts, int 
         for (int k = 0; k < 6; ++k) q.theta[k] = pr.ikOk ? pr.theta[k] : 0.0;
         q.ikOk = pr.ikOk ? 1 : 0;
         q.reverted = pr.reverted ? 1 : 0;
-        q.violation = pr.viol;
+        // 点云落点仅用于候选择优，行端外扩允许喷出扫描边界。
+        q.violation = pr.viol & ~RS_VIOL_AIM_MISS;
         q.clearanceToolMm = measured(pr.clrTool);
         q.clearanceLinkMm = measured(pr.clrLink);
         // 最近部位按"有没有这个部位"决定，不再挂在 ikOk 上：
@@ -6134,9 +6319,9 @@ static RobotSafetyResult robot_safety_check_impl(const SprayTrajPoint* pts, int 
         q.linkKind = pr.linkKind;
         q.linkJ0 = pr.linkJ0;
         q.linkJ1 = pr.linkJ1;
-        if (pr.viol) {
+        if (q.violation) {
             for (int b = 0; b < RS_VIOL_COUNT; ++b)
-                if (pr.viol & (1u << b)) ++vc.byRule[b];
+                if (q.violation & (1u << b)) ++vc.byRule[b];
             ++vc.total;
         }
         angles.push_back(pr.sprayAngle);

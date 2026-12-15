@@ -10,8 +10,14 @@
       —— 用 dotnet new wpf 的空白模板都能复现，与项目代码无关。
       机器上 WindowsDesktop 运行时 10.0.14 已装，直接对齐即可。
       换回 net9 的唯一前提是装 .NET 9 SDK，且要同步改回本行与 start_viewer.bat。
+
+      2026-11-27 已按上述前提换回 net9.0-windows：本机 dotnet list-sdks 只有
+      7.0.100 / 9.0.306，无 SDK 10，net10 目标直接报 NETSDK1045 无法编译。
+      SDK 9 写 net9 的 BAML 不会触发 MC1000，实测可正常构建。
+      若换到装有 SDK 10 的机器，把本行改回 net10.0-windows 即可（start_viewer.bat
+      两档路径都写了，无需改）。
     -->
-    <TargetFramework>net10.0-windows</TargetFramework>
+    <TargetFramework>net9.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>

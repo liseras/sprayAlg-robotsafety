@@ -43,3 +43,12 @@ if(MSVC)
 endif()
 set_target_properties(spray_safety PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+# 按需构建。对拍控制器的 G9 法兰位姿，直接调用内部 FK / IK，不增加 DLL 导出。
+add_executable(g9_kinematics_check EXCLUDE_FROM_ALL ../_regress/g9_kinematics_check.cpp stamp.cpp)
+target_compile_definitions(g9_kinematics_check PRIVATE SPRAYTRAJ_EXPORTS)
+if(MSVC)
+    target_compile_options(g9_kinematics_check PRIVATE /utf-8)
+endif()
+set_target_properties(g9_kinematics_check PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)

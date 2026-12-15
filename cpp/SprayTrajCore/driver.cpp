@@ -139,7 +139,23 @@ int main(int argc, char** argv){
     //           -st <薄壳双面壁厚mm>（默认 4；传 0 仍按默认值，不关闭双面）
     //           -minw <最小可喷宽度mm>（重建面片最小外接矩形短边 < 此值即判为
     //                线状/退化面，不输出；0=关闭，默认18）
+    double aim[3] = {};
+    double planTilt = 0.0;
+    // -planonce <mode> [-basepose "m0,...,m15"]：走统一规划入口新接口（查看器口径）。
+    bool usePlanOnce = false;
+    int planMode = 4;
+    double planBasePose[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    bool haveBasePose = false;
     for(int i=4;i+1<argc;++i){
+        if(!strcmp(argv[i],"-planonce")){ usePlanOnce = true; planMode = atoi(argv[i+1]); }
+        if(!strcmp(argv[i],"-basepose")){
+            double v[16];
+            if(std::sscanf(argv[i+1], "%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf",
+                 &v[0],&v[1],&v[2],&v[3],&v[4],&v[5],&v[6],&v[7],
+                 &v[8],&v[9],&v[10],&v[11],&v[12],&v[13],&v[14],&v[15]) == 16){
+                std::memcpy(planBasePose, v, sizeof(v)); haveBasePose = true;
+            } else { fprintf(stderr, "-basepose 需要 16 个逗号分隔的数\n"); return 1; }
+        }
         if(!strcmp(argv[i],"-flat"))  p.flatnessTol  = atof(argv[i+1]);
         if(!strcmp(argv[i],"-minw"))  p.minFaceWidth = atof(argv[i+1]);
         if(!strcmp(argv[i],"-curve")) p.curvatureTol = atof(argv[i+1]);
@@ -148,6 +164,13 @@ int main(int argc, char** argv){
         if(!strcmp(argv[i],"-row"))   p.scanRowSpacing = atof(argv[i+1]);
         if(!strcmp(argv[i],"-pt"))    p.pointSpacing   = atof(argv[i+1]);
         if(!strcmp(argv[i],"-so"))    p.standoff       = atof(argv[i+1]);
+        // -plantilt <K> -aim x,y,z：平面规划倾角系数和点云系目标枪轴（枪口指向工件）。
+        if(!strcmp(argv[i],"-plantilt")) planTilt = atof(argv[i+1]);
+        if(!strcmp(argv[i],"-aim") &&
+           std::sscanf(argv[i+1], "%lf,%lf,%lf", &aim[0], &aim[1], &aim[2]) != 3){
+            fprintf(stderr, "-aim 需要三个以逗号分隔的分量\n");
+            return 1;
+        }
         if(!strcmp(argv[i],"-sp"))    p.speed          = atof(argv[i+1]);
         if(!strcmp(argv[i],"-gc"))    p.gunClear       = atof(argv[i+1]);
         if(!strcmp(argv[i],"-ee"))    p.edgeExtend     = atof(argv[i+1]);
@@ -205,7 +228,13 @@ int main(int argc, char** argv){
     // ABI 自检：C# 侧 Native.cs 必须逐字段一致，改结构体后对一下这三个数
     printf("[abi] sizeof Params=%zu Plane=%zu Point=%zu Result=%zu\n",
         sizeof(SprayTrajParams), sizeof(SprayTrajPlane), sizeof(SprayTrajPoint), sizeof(SprayTrajResult));
-    SprayTrajResult r = spray_traj_generate(xyz.data(), n, &p);
+    SprayTrajResult r;
+    if(usePlanOnce){
+        printf("[planonce] mode=%d basepose=%s\n", planMode, haveBasePose ? "给定" : "单位阵");
+        r = spray_traj_plan_once_ret(xyz.data(), n, &p, planBasePose, planMode, planTilt);
+    } else {
+        r = spray_traj_generate_tilted(xyz.data(), n, &p, aim, planTilt);
+    }
     if(r.error){ printf("失败: %s\n", r.error); spray_traj_free(&r); return 1; }
     printf("OK: rows=%d points=%d rms=%.3f seg_mean=%.3f seg_max=%.3f\n",
         r.rows, r.count, r.plane_rms, r.seg_len_mean, r.seg_len_max);

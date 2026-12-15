@@ -159,6 +159,10 @@ namespace SprayTrajViewer
         // 平放面倾角方向（基座系）：0=不指定（旧口径）；+1=往基座 +X 倾；−1=往基座 −X 倾。
         // 安全层在基座系里算，基座 +Z 竖直向上；只有基座位姿已知时才生效。
         public double tiltSideX;
+        // 倾角基准轴：决定 tilt = tiltNonUpDeg × α/90 里的 α（枪朝哪算"正对"）。
+        // 0=自动(基座 ±X，历史口径) 1/2=基座 ±X 3/4=基座 ±Y 5=重力向上 6=基座→工件(推荐)。
+        // 必须与 robot_safety.h 的 RobotSafetyParams 末尾同序，否则 ABI 错位。
+        public int    tiltRefMode;
     }
 
     public enum RobotSafetyModel
@@ -166,6 +170,8 @@ namespace SprayTrajViewer
         Vs087 = 0,
         CgxiG20 = 1,
         CgxiG20Bent = 2,
+        CgxiG9 = 3,
+        CgxiG9Bent = 4,
     }
 
     public static class RobotSafetyPose
@@ -175,6 +181,7 @@ namespace SprayTrajViewer
         public const int GeometryFirst = 1 << 3;
         public const int ReachAssist = 1 << 4;
         public const int ShapeShift = 1 << 5;
+        public const int UsePlannedAxis = 1 << 6;
     }
 
     // 违规位（与 RS_VIOL_* 一致）
@@ -191,7 +198,6 @@ namespace SprayTrajViewer
         public const uint LinkHit = 1u << 8;    // 连杆/关节/底座撞点云
         public const uint ToolHit = 1u << 9;    // 枪体/细管/喷嘴撞点云
         public const uint StepJump = 1u << 10;  // 相邻 TCP 步长跳变（跨行/跨换段也查）
-        public const uint AimMiss = 1u << 11;   // 名义喷距窗口内缺少点云支撑
         // Collision 是旧版汇总位，本层已由 LinkHit/ToolHit 细分，不再置位（保留位序不破坏兼容）
     }
 
@@ -293,7 +299,7 @@ namespace SprayTrajViewer
         public int    azRows;        // 方位角决策单元数（= 轨迹行数）
         public int    azStanceRows;  // 其中实际改用「站位侧」的行数（azMode=1 时恒为 0）
         public int    l0Issues;
-        public int    aimMissPoints;
+        public int    aimMissPoints; // ABI 兼容字段，返回 0
         public double standoffMedianMm;
         public IntPtr error;         // const char*
     }
@@ -310,7 +316,23 @@ namespace SprayTrajViewer
             [In] double[] xyz, int n, ref SprayTrajParams p);
 
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern SprayTrajResult spray_traj_generate_tilted(
+            [In] double[] xyz, int n, ref SprayTrajParams p, [In] double[] aimXYZ, double tiltK);
+
+        /// <summary>
+        /// 唯一规划入口：内部固定可喷侧=相机系 −Z、由 basePose+基准模式派生 aim、走倾斜生成。
+        /// 查看器与 SprayVisionSimple 共用此函数，保证同一输入逐点一致。
+        /// </summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern SprayTrajResult spray_traj_plan_once_ret(
+            [In] double[] xyz, int n, ref SprayTrajParams p,
+            [In] double[] basePose16, int aimRefMode, double tiltK);
+
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         public static extern void spray_traj_free(ref SprayTrajResult res);
+
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void spray_traj_copy_face_ids(ref SprayTrajResult res, [Out] int[] faceIds);
 
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         public static extern RobotSafetyParams robot_safety_default_params();

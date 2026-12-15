@@ -1443,7 +1443,88 @@ static bool mesh_box_cells(const std::vector<unsigned char>& occ, int width, int
     return true;
 }
 
-static bool build_plane_mesh(const std::vector<Vec2>& uv, double reconGap, double fillHole,
+// 同一平面上的长条被扫描缺口横向切断时，闭孔填补无法接上两段。
+static void join_planar_seam(std::vector<std::vector<Vec2>>& outers,
+                             const std::vector<Vec2>& uv, const std::vector<double>& heights,
+                             double reconGap, double fillHole)
+{
+    const char* dump = std::getenv("SPRAYTRAJ_DUMP");
+    const bool debug = dump && dump[0] == '1';
+    const auto& a = outers[0];
+    const auto& b = outers[1];
+    std::vector<Vec2> hull = a;
+    hull.insert(hull.end(),b.begin(),b.end());
+    hull = convexHull(std::move(hull));
+    if(hull.size() < 3) return;
+    if(polyArea2(a)+polyArea2(b) < 0.80*polyArea2(hull)) return;
+
+    auto longAxis = [](const std::vector<Vec2>& polygon, Vec2& axis){
+        std::vector<Vec2> rectangle;
+        if(minAreaRect(polygon,rectangle) <= 0.0) return false;
+        const Vec2 u = rectangle[1]-rectangle[0], v = rectangle[3]-rectangle[0];
+        const double uSize = len2(u), vSize = len2(v);
+        axis = norm2(uSize >= vSize ? u : v);
+        return std::max(uSize,vSize) >= 2.0*std::min(uSize,vSize);
+    };
+    Vec2 along, axisA, axisB;
+    if(!longAxis(hull,along) || !longAxis(a,axisA) || !longAxis(b,axisB)) return;
+    const double cosLimit = std::cos(8.0*3.141592653589793/180.0);
+    if(std::fabs(dot2(along,axisA)) < cosLimit || std::fabs(dot2(along,axisB)) < cosLimit) return;
+
+    const Vec2 across{-along.y,along.x};
+    auto extent = [](const std::vector<Vec2>& polygon, Vec2 axis){
+        std::pair<double,double> bounds{1e30,-1e30};
+        for(Vec2 q : polygon){
+            const double t = dot2(q,axis);
+            bounds.first = std::min(bounds.first,t);
+            bounds.second = std::max(bounds.second,t);
+        }
+        return bounds;
+    };
+    const auto ax = extent(a,along), bx = extent(b,along);
+    const auto ay = extent(a,across), by = extent(b,across);
+    const double gap = std::max(ax.first,bx.first)-std::min(ax.second,bx.second);
+    const double overlap = std::min(ay.second,by.second)-std::max(ay.first,by.first);
+    const double width = std::max(ay.second-ay.first,by.second-by.first);
+    if(debug)
+        fprintf(stderr,"[mesh] 同面接缝候选: 缝宽 %.1fmm，边缘重合 %.1f / %.1fmm\n",gap,overlap,width);
+    if(gap <= 0.0 || gap >= fillHole || gap > std::min(3.0*reconGap,0.5*width) ||
+       overlap < 0.75*width) return;
+
+    // 核对靠近接缝的实测点，避免投影上挨着的台阶或正反面被接起来。
+    const bool aFirst = ax.second < bx.first;
+    const double edgeA = aFirst ? ax.second : ax.first;
+    const double edgeB = aFirst ? bx.first : bx.second;
+    std::vector<double> ha, hb;
+    for(size_t i=0; i<uv.size(); ++i){
+        const double x = dot2(uv[i],along);
+        const double y = dot2(uv[i],across);
+        if(y < std::max(ay.first,by.first) || y > std::min(ay.second,by.second)) continue;
+        if(std::fabs(x-edgeA) <= 2.0*reconGap && pointInPoly(uv[i],a)) ha.push_back(heights[i]);
+        if(std::fabs(x-edgeB) <= 2.0*reconGap && pointInPoly(uv[i],b)) hb.push_back(heights[i]);
+    }
+    if(ha.size() < 6 || hb.size() < 6){
+        if(debug) fprintf(stderr,"[mesh] 同面接缝样点不足: %zu / %zu\n",ha.size(),hb.size());
+        return;
+    }
+    std::sort(ha.begin(),ha.end());
+    std::sort(hb.begin(),hb.end());
+    const double zGap = std::fabs(ha[ha.size()/2]-hb[hb.size()/2]);
+    const double depthSpan = std::max(ha[ha.size()*4/5],hb[hb.size()*4/5]) -
+                             std::min(ha[ha.size()/5],hb[hb.size()/5]);
+    if(zGap > 3.0 || depthSpan > 0.75*reconGap){
+        if(debug) fprintf(stderr,"[mesh] 同面接缝高度: 中位差 %.2fmm，20–80%% 高度跨度 %.2fmm\n",zGap,depthSpan);
+        return;
+    }
+
+    fprintf(stderr,"[mesh] 同面窄缝补全: 缝宽 %.1fmm，边缘重合 %.1fmm，实测高度差 %.1fmm\n",
+            gap,overlap,zGap);
+    outers[0] = std::move(hull);
+    outers.pop_back();
+}
+
+static bool build_plane_mesh(const std::vector<Vec2>& uv, const std::vector<double>& heights,
+                             double reconGap, double fillHole,
                              double minFaceWidth,
                              std::vector<Vec2>& outVerts, std::vector<int>& outTris,
                              int maxVerts, int maxTris,
@@ -1738,6 +1819,8 @@ static bool build_plane_mesh(const std::vector<Vec2>& uv, double reconGap, doubl
             }
         }
     }
+    if(!box && fillHole > 0.0 && outers.size() == 2 && holes.empty())
+        join_planar_seam(outers,uv,heights,reconGap,fillHole);
 
     // 6.5) 窄条面矩形补全
     // 场景：折型板的折边带只有 ~43mm 宽、700mm 长，激光对它是掠射，点云沿长向
@@ -6675,7 +6758,7 @@ enum class TrajectoryFailure { Other, NoRows, AngleWindow, CandidatePath, BoxRep
 
 static void spray_traj_core(
     const double* xyz, int n, const SprayTrajParams* params, SprayTrajResult* out,
-    TrajectoryFailure& failure, bool enableCandidateCheck)
+    TrajectoryFailure& failure, bool enableCandidateCheck, Vec3 aim, double tiltK)
 {
     failure = TrajectoryFailure::Other;
     SprayTrajResult& res = *out;
@@ -6688,6 +6771,7 @@ static void spray_traj_core(
 
     // 可喷侧参考方向：非 +Z 时先把点云整体旋转到"up = +Z"，出口再转回（见 UpFrame 注释）
     const UpFrame uf = read_up_frame();
+    if(tiltK > 0.0) aim = norm(uf.fwd(aim));
     if(uf.active)
         fprintf(stderr, "[坐标系] 点云按相机系处理：可喷侧 up=(%.2f,%.2f,%.2f) → 入口旋转 %.1f° 到 +Z，出口转回（轨迹仍在原坐标系）\n",
                 uf.up.x, uf.up.y, uf.up.z, uf.ang*180.0/3.141592653589793);
@@ -6929,36 +7013,31 @@ static void spray_traj_core(
             }
         }
         std::vector<PlaneSeg> keep;
-        // 碎面口径（用户 2026-11-20 拍板）：命中**任一**碎面特征即丢，不再要求三条全中。
+        // 碎面口径（用户 2026-11-20 拍板，2026-12-15 收紧）：命中**任一**碎面特征即丢，不再要求三条全中。
         //   F1 点数占比 < 3%
         //   F2 面内窄向宽度 < 重建栅格 kReconGap（重建时必然压成单格，轮廓与布行都失去意义）
         //   F3 贴住某个更大的同向面（夹角<25° 且 点到该面中位距离<=5mm）→ 被切出来的冗余带
-        // 唯一豁免：与主面夹角>40°（独立朝向）且 窄向宽度>=栅格 且 不贴任何同向大面。
-        //   依据是历史实测：cao 槽型盘 66.1° 侧壁 578 点/占比 2.75%，纯按占比会被误删 → 整面漏喷。
-        //   这不是"放宽口径"，而是"独立朝向 + 能重建出几何"本身就不构成碎面。
+        // 2026-12-15 用户口径：**小面就是要过滤，没有朝向豁免**。
+        //   原先"与主面夹角>40° 且窄向宽度>=栅格"的独立朝向小面被当真实结构保留，
+        //   实测在细长薄壁件上会让顶部两小块只出 31.7mm/9 点的孤立小段（cloud-export3）。
+        //   D5 改为只看点数占比：非主面、占比 < fragShare 一律丢（环带面仍走 isRingFace 豁免）。
         // 回退：SPRAYTRAJ_FRAG_AND=1 走旧的全中口径，便于 A/B。
         const bool fragAnd = (std::getenv("SPRAYTRAJ_FRAG_AND") != nullptr);
         // 碎面短边阈值：与重建栅格对齐（重建表达不了一个栅格宽以下的面）。
-        // 用户 2026-11-20：独立朝向面的豁免短边阈值要可调 → SPRAYTRAJ_FRAG_SHORT 覆盖。
+        // 可用 SPRAYTRAJ_FRAG_SHORT 覆盖。
         double fragShort = kReconGap;
         if(const char* e = std::getenv("SPRAYTRAJ_FRAG_SHORT")){
             const double v = std::atof(e);
             if(v > 0.0) fragShort = v;
         }
-        // 点数占比阈值（用户 2026-11-20 14:19 拍板：从 3% 拉到 10%）。
-        // 理由：轨迹要尽量简洁，不是所有小面都值得喷——只出一两行、又和主面近共面的小面，
+        // 点数占比阈值（用户 2026-11-20 14:19 从 3% 拉到 10%）。
+        // 理由：轨迹要尽量简洁，不是所有小面都值得喷——只出一两行的小面，
         // 喷了只是给机器人加一堆换行/抬枪，膜厚收益可以忽略。
         // 3% 那条在 p047 上正好被"2593/79270=3.3%"擦边放行，属于阈值定得太窄。
         double fragShare = 0.10;
         if(const char* e = std::getenv("SPRAYTRAJ_FRAG_SHARE")){
             const double v = std::atof(e);
             if(v > 0.0) fragShare = v;
-        }
-        // "近共面"的夹角上限：超过这个角度算独立朝向（侧壁/翻边），归豁免管。
-        double fragAng = 40.0;
-        if(const char* e = std::getenv("SPRAYTRAJ_FRAG_ANG")){
-            const double v = std::atof(e);
-            if(v > 0.0) fragAng = v;
         }
         size_t fragDropPts = 0, nFragDrop = 0;
         for(size_t i=0;i<segs.size();++i){
@@ -6988,15 +7067,10 @@ static void spray_traj_core(
             }
             // 三条独立判据（用户 2026-11-20 定稿口径）
             const bool d1 = okE && (wN < fragShort);                   // 短边 < 阈值（无条件丢）
-            // D5：点数占比 < fragShare(默认10%) **且** 与主面近共面（夹角 < fragAng，默认40°）。
-            // 加"近共面"这一维是用户 14:19 的要求：小面如果独立朝向（侧壁/翻边/窄筋），
-            // 主面的喷锥打不到，必须自己走；但**和主面几乎共面**的小面，主面布行时早就
-            // 连带覆盖了，再给它单独出一两行只是白加换行/抬枪。
-            const bool d5 = (!major) && (angMain < fragAng);
+            // D5：点数占比 < fragShare(默认10%) → 小面，一律丢（不看与主面的夹角，无朝向豁免）。
+            const bool d5 = (!major);
             const bool d6 = (hostIdx < meta.size()) && (hostAng < 25.0) && (dMed <= 5.0);  // 夹角小且距离近
             const bool isMainFace = (i == maxIdx);
-            // 豁免：独立朝向(>40°) 且 短边 >= 阈值 → 窄筋/翻边/侧壁，真实结构
-            const bool realStruct = (angMain > 40.0) && okE && (wN >= fragShort);
 
             // ---- 环形 / 类环形豁免（用户 2026-11-20 14:23：要考虑环形、类环形）----
             // D5「占比小 + 近共面」会误杀环带：一圈凸筋、方框焊环、跑道环的面积确实小、
@@ -7034,14 +7108,14 @@ static void spray_traj_core(
                                                 "但不存在共面宿主面 → 真实窄结构（窄筋/翻边），不丢\n",
                                         meta[i].n, wN, kReconGap);
                 } else drop = (!big && !distinct);
-            } else {                           // 新口径：任一命中即丢
-                drop = !isMainFace && !isRingFace && (d1 || d6 || (d5 && !realStruct));
+            } else {                           // 新口径：任一命中即丢（小面无豁免）
+                drop = !isMainFace && !isRingFace && (d1 || d5 || d6);
             }
 
             if(drop){
                 char why[96]; why[0]=0;
                 if(d1) strcat(why, "D1短边<阈值 ");
-                if(d5) strcat(why, "D5占比小且近共面 ");
+                if(d5) strcat(why, "D5小面（占比<阈值） ");
                 if(d6) strcat(why, "D6夹角小且距离近 ");
                 fprintf(stderr, "[split] 丢弃碎面: 点数=%zu (占比%.1f%%, 与主面夹角%.1f°, "
                                 "面内%.1f×%.1fmm, 短边阈值%.0fmm%s) 命中[%s]\n",
@@ -7052,10 +7126,6 @@ static void spray_traj_core(
                 fragDropPts += meta[i].n; ++nFragDrop;
                 continue;
             }
-            if(!big && distinct)
-                fprintf(stderr, "[split] 保留独立朝向小面: 点数=%zu (占比%.1f%%, 与主面夹角%.1f° > 40°, "
-                                "面内%.1f×%.1fmm) → 真实结构\n",
-                        meta[i].n, ratio*100.0, angMain, okE?wN:-1.0, okE?wL:-1.0);
             keep.push_back(std::move(s));
         }
         if(nFragDrop && fragDropPts*100.0/(double)total > 40.0)
@@ -7866,6 +7936,12 @@ static void spray_traj_core(
             const double v = std::atof(e);
             if(v > 0.0) fragShort2 = v;
         }
+        // 与第一级同一口径（2026-12-15）：小面一律过滤，无朝向豁免。
+        double fragShare2 = 0.10;
+        if(const char* e = std::getenv("SPRAYTRAJ_FRAG_SHARE")){
+            const double v = std::atof(e);
+            if(v > 0.0) fragShare2 = v;
+        }
         std::vector<double> wN2(segs.size(), -1.0), wL2(segs.size(), -1.0);
         for(size_t i=0;i<segs.size();++i){
             double a=0,b=0;
@@ -7878,8 +7954,7 @@ static void spray_traj_core(
             const double angMain = std::acos(std::min(1.0, std::fabs(dot(segs[i].pl.n, mainPl2.n))))*180.0/3.141592653589793;
             const bool okE = wN2[i] > 0.0;
             const bool d1 = okE && (wN2[i] < fragShort2);
-            const bool d5 = ratio < 0.03;
-            const bool realStruct = (angMain > 40.0) && okE && (wN2[i] >= fragShort2);
+            const bool d5 = ratio < fragShare2;                 // 小面一律丢（无朝向豁免）
             bool d6 = false; size_t host=segs.size(); double hAng=0.0, dMed=1e18;
             for(size_t j=0;j<segs.size();++j){
                 if(j==i || segs[j].inl.size() <= segs[i].inl.size()) continue;
@@ -7893,12 +7968,12 @@ static void spray_traj_core(
                 dMed = dd[dd.size()/2];
                 d6 = (dMed <= 5.0);
             }
-            if(d1 || d6 || (d5 && !realStruct)){
+            if(d1 || d6 || d5){
                 drop2[i] = 1;
                 fprintf(stderr, "[split] 终检丢弃衍生面: 点数=%zu (占比%.1f%%, 与主面夹角%.1f°, "
                                 "面内%.1f×%.1fmm) 命中[%s%s%s]\n",
                         segs[i].inl.size(), ratio*100.0, angMain, wN2[i], wL2[i],
-                        d1?"D1短边 ":"", d5?"D5占比<3% ":"", d6?"D6贴同向大面 ":"");
+                        d1?"D1短边 ":"", d5?"D5小面 ":"", d6?"D6贴同向大面 ":"");
                 if(d6) fprintf(stderr, "[split]   终检 D6: 宿主=面%zu 夹角=%.1f° 中位距离=%.2fmm\n", host, hAng, dMed);
             }
         }
@@ -8187,9 +8262,11 @@ static void spray_traj_core(
         }
         {
             std::vector<Vec2> uv; uv.reserve(segs[i].inl.size());
+            std::vector<double> heights; heights.reserve(segs[i].inl.size());
             for(int k : segs[i].inl){
                 Vec3 d = Pf[k]-P.c;
                 uv.push_back(Vec2{ dot(d,uf), dot(d,vf) });
+                heights.push_back(dot(d,P.n));
             }
             std::vector<Vec2> verts; std::vector<int> tris;
             // 调试：SPRAYTRAJ_DUMP=1 时导出该面内点的局部 (u,v) 坐标，供离线复现
@@ -8233,7 +8310,7 @@ static void spray_traj_core(
                     }
                 }
                 if(isBox) boxPolicy = box_face_policy(box,i,segs[i],Pf,cn,uf,vf,params->fillHoleSize);
-                okMesh = build_plane_mesh(uv, isBox ? kReconGap : cellMesh,
+                okMesh = build_plane_mesh(uv, heights, isBox ? kReconGap : cellMesh,
                                           params->fillHoleSize, params->minFaceWidth,
                                           verts, tris,
                                           SPRAYTRAJ_PLANE_MAX_POLY_VERTS,
@@ -8670,7 +8747,17 @@ static void spray_traj_core(
         return rs;
     };
 
-    std::vector<SprayTrajPoint> allPts;
+    struct PlannedPoint : SprayTrajPoint {
+        int face = -1;
+        PlannedPoint() : SprayTrajPoint{} {}
+        PlannedPoint(double x, double y, double z, double i, double j, double k,
+                     double speed, int spray, int kind = 0, int face = -1)
+            : SprayTrajPoint{x,y,z,i,j,k,speed,spray,kind}, face(face) {}
+    };
+    auto sharedFace = [](const PlannedPoint& a, const PlannedPoint& b){
+        return a.face == b.face ? a.face : -1;
+    };
+    std::vector<PlannedPoint> allPts;
     // 每个面的"面内轨迹"在 allPts 里的区间，供最后的重排阶段使用。
     // 只记区间、不改任何生成逻辑：区间内是该面自己的点（喷涂点 + 面内换行空移），
     // 区间外是面间过渡点。重排时会丢掉旧的过渡点、按新顺序重建（见"5.面顺序重排"）。
@@ -8915,6 +9002,8 @@ static void spray_traj_core(
     const double gunClearEff = params->gunClear > 0.0
                              ? params->gunClear
                              : std::max(12.0, 0.2*params->standoff);
+    constexpr double deg = 3.141592653589793 / 180.0;
+    constexpr double maxSpraySideTilt = 89.0 * deg;
     KdTree candidateTree;
     bool usedCandidateCheck = false;
     std::vector<char> boxFacePlanned(isBox ? segs.size() : 0, 0);
@@ -9012,9 +9101,9 @@ static void spray_traj_core(
     // 墙前 20mm 与墙后 20mm 在距离上完全一样，旧判据一律放行。
     // 注意不能用"点在面背侧"来判：枪在腔内时，对**所有外壁面**都在背面（合法）；
     // 枪在件外时，对所有内壁面都在背面（也合法）。只有"跨越"才是穿模。
-    auto segCrossFace=[&](const Vec3& A, const Vec3& B)->bool{
+    auto segCrossFace=[&](const Vec3& A, const Vec3& B, int skipSi = -1)->bool{
         for(const auto& f : blkFaces){
-            if(f.curved) continue;      // 曲面/球面的拟合平面横穿自身，跨越它≠穿模；靠点云净空判
+            if(f.si == skipSi || f.curved) continue; // 曲面拟合平面不能用于判断穿面
             const double da = dot(A - f.c, f.n), db = dot(B - f.c, f.n);
             if(da * db > 0.0) continue;                       // 同侧，不可能穿
             if(std::fabs(da - db) < 1e-12) continue;          // 与面平行且共面
@@ -9139,7 +9228,7 @@ static void spray_traj_core(
     const bool xfDbg = std::getenv("SPRAYTRAJ_TRANS_DBG") != nullptr;
     auto tryShortFaceLink=[&](const Vec3& pEnd, const Vec3& nEnd,
                               const Vec3& pStart, const Vec3& nStart,
-                              std::vector<SprayTrajPoint>& out)->bool{
+                              std::vector<PlannedPoint>& out)->bool{
         const double d = len(pStart - pEnd);
         const double nd = dot(nEnd, nStart);
         const double angDeg = std::acos(std::max(-1.0,std::min(1.0,nd)))*180.0/3.141592653589793;
@@ -9711,6 +9800,28 @@ static void spray_traj_core(
         }
 
         enum class RayTarget { NoHit, OnTarget, Blocked };
+        Vec3 nozzleOut = pl.n;
+        if(tiltK > 0.0 && !(seg.curved && isCurved)){
+            const Vec3 desiredOut = aim*(-1.0);
+            const double align = dot(pl.n, desiredOut);
+            Vec3 tangent = desiredOut - pl.n*align;
+            const double tangentLen = len(tangent);
+            // K 是初始枪轴与目标差 90° 时的偏转角，按全部夹角范围线性给倾角。
+            if(tangentLen > 1e-9 || align < 0.0){
+                // 正对目标反方向时各个偏转方位都等效，优先取可喷参考方向在面内的投影。
+                if(tangentLen <= 1e-9){
+                    const Vec3 ref = std::fabs(pl.n.z) < 0.9 ? Vec3{0,0,1} : Vec3{1,0,0};
+                    tangent = ref - pl.n*dot(pl.n, ref);
+                }
+                const double alpha = std::atan2(tangentLen, align);
+                const double angle = std::min(maxSpraySideTilt, alpha * (tiltK/90.0));
+                nozzleOut = norm(pl.n*std::cos(angle) + norm(tangent)*std::sin(angle));
+            }
+        }
+        const Vec3 tiltOffset = (nozzleOut - pl.n)*params->standoff;
+        const bool tilted = len(tiltOffset) > 1e-9;
+        // 大倾角时枪位可能接近本面。用有限面片和实际点云查净空，包括本面。
+        const int clearanceSkipFace = tilted ? -1 : (int)si;
         std::vector<unsigned char> target;
         if(needsCandidateCheck){
             if(candidateTree.nodes.empty()) candidateTree.init(P);
@@ -9725,7 +9836,7 @@ static void spray_traj_core(
             const double standoff = params->standoff;
             const double extra = std::max(0.0, std::min(params->flatnessTol, std::max(2.0, 0.6*standoff)));
             const double rayLength = maxSprayD > 0.0 ? maxSprayD : standoff + extra;
-            const Vec3 dir = pl.n*(-1.0);
+            const Vec3 dir = nozzleOut*(-1.0);
             const int hit = candidateTree.firstRayPoint(gunPos, dir, rayLength, rayRadius);
             auto dbg = [&](const char* why, int matching = -1)->void{
                 if(!hitDbg) return;
@@ -10040,6 +10151,7 @@ static void spray_traj_core(
                 }
                 if(hasLast) prevNormal = lastN;
                 if(allPts.size() > faceBeg){
+                    for(size_t k=faceBeg; k<allPts.size(); ++k) allPts[k].face = (int)si;
                     if(fanCoverOn) fanHarvest(faceBeg, allPts.size(), surf.n0);
                     faceSpan.push_back({faceBeg, allPts.size(), si});
                 }
@@ -10080,7 +10192,7 @@ static void spray_traj_core(
                 // 非代表点不参与判据：它们进不了 P2（isPlan 已在投影处挡掉），
                 // 判了也是对结果零贡献，白白多花 3 倍查询。
                 if(!isPlan[(size_t)i]) return;
-                Vec3 q = Pf[i] + pl.n*params->standoff;
+                Vec3 q = Pf[i] + nozzleOut*params->standoff;
                 // 只判 "d < gunClear"，用半径上界查询；远点 O(log n) 剪枝。
                 double d = partTree.nearestWithinExcept(q, gunClear, faceSkipMask[si]);
                 // 绝对兜底：**不排除任何面**，测枪位到整件的最近距离。
@@ -10094,8 +10206,8 @@ static void spray_traj_core(
                 // 整个过滤退化成 O(N × 3万)。而本处只判 "d < gunClear"，
                 // nearestWithin 返回 min(真实最近距离, gunClear)，对这条判据逐位等价。
                 d = std::min(d, partTree.nearestWithin(q, gunClear));
-                d = std::min(d, planeClearAt(q, (int)si));   // 面几何（棱边点可能被去噪删掉）
-                d = std::min(d, edgeClearAt(q, (int)si));    // 棱边/边界线
+                d = std::min(d, planeClearAt(q, clearanceSkipFace));   // 面几何（棱边点可能被去噪删掉）
+                d = std::min(d, edgeClearAt(q, clearanceSkipFace));    // 棱边/边界线
                 if(d < gunClear){ keepFlag[(size_t)ii] = 0; ++dropN; }
             });
             std::vector<int> keep; keep.reserve(inl.size());
@@ -10199,7 +10311,7 @@ static void spray_traj_core(
             int dropF = 0;
             for(size_t k=nRealP2; k<P2.size(); ++k){
                 Vec3 X = pl.c + u*P2[k].x + v*P2[k].y;
-                if(gunClearAt(X, pl.n, (int)si) < gunClearEff + 1.0){ ++dropF; continue; }
+                if(gunClearAt(X, nozzleOut, clearanceSkipFace) < gunClearEff + 1.0){ ++dropF; continue; }
                 keepP2.push_back(P2[k]);
             }
             if(dropF){
@@ -10806,7 +10918,7 @@ static void spray_traj_core(
                 for(int t=0;t<3;++t){
                     Vec2 w = rotInv(Vec2{xs3[t], r.yc});
                     Vec3 X = pl.c + u*w.x + v*w.y;
-                    if(gunClearAt(X, pl.n, (int)si) < gunClearEff) return false;
+                    if(gunClearAt(X, nozzleOut, clearanceSkipFace) < gunClearEff) return false;
                 }
                 return true;
             };
@@ -10871,7 +10983,7 @@ static void spray_traj_core(
                         Vec2 q2{ (sgn>0 ? r.xe : r.xs) + sgn*d, r.yc };
                         Vec2 w = rotInv(q2);
                         Vec3 X = pl.c + u*w.x + v*w.y;
-                        const double clr = gunClearAt(X, pl.n, (int)si);
+                        const double clr = gunClearAt(X, nozzleOut, clearanceSkipFace);
                         if(extDbg && (d<=3 || clr < gunClearEff+5))
                             fprintf(stderr, "[ext] 面%zu row yc=%.1f side=%d d=%.0f X=(%.1f,%.1f,%.1f) clr=%.1f\n",
                                     si, r.yc, side, d, X.x, X.y, X.z, clr);
@@ -10891,7 +11003,7 @@ static void spray_traj_core(
         }
 
         // 生成该平面的 2D 轨迹。元素 = (旋转系 2D 坐标, spray, 额外抬升 lift)：
-        // 3D 枪位 = 面点 X(p2) + pl.n·(standoff + lift)。lift=0 即普通贴面轨迹点；
+        // 3D 枪位 = 面点 X(p2) + nozzleOut·standoff + pl.n·lift。lift=0 即喷涂点；
         // lift>0 用于"抬枪绕行"的过渡点（净空不足的连接段降级，见下方 connSafe）。
         // 任意 3D 点都能表达：h = dot(P-pl.c, pl.n)，p2 = rot(投影到面内 2D)，
         // lift = h - standoff —— (2D, lift) → 3D 是仿射映射，直线段仍是直线段。
@@ -11019,10 +11131,11 @@ static void spray_traj_core(
         auto clearMin3=[&](const Vec3& g)->double{
             // 只用于和 gunClearEff(-0.5) 比较；上界取 gunClearEff 保持判定一致。
             double d = partTree.nearestWithinExcept(g, gunClearEff, faceSkipMask[si]);
+            if(tilted) d = std::min(d, partTree.nearestWithin(g, gunClearEff));
             // 与 gunClearAt 同口径：点云 + 面（投影在面内）+ 面边界线。只用点云时，
             // 棱边上的点一旦稀疏/被去噪删掉就会把"贴着壁面飞"判成安全。
-            d = std::min(d, planeClearAt(g, (int)si));
-            d = std::min(d, edgeClearAt(g, (int)si));
+            d = std::min(d, planeClearAt(g, clearanceSkipFace));
+            d = std::min(d, edgeClearAt(g, clearanceSkipFace));
             return d;
         };
         auto clearOK3=[&](const Vec3& g)->bool{
@@ -11033,7 +11146,12 @@ static void spray_traj_core(
         auto gunOf2=[&](const Vec2& p2)->Vec3{
             Vec2 w = rotInv(p2);
             Vec3 X = pl.c + u*w.x + v*w.y;
-            return X + pl.n*params->standoff;
+            return X + nozzleOut*params->standoff;
+        };
+        auto sprayRayBlocked = [&](const Vec3& g){
+            // 喷束止于本面，保留落点附近 2mm 给重建棱边的误差。
+            return tilted && params->standoff > 2.0 &&
+                   segCrossFace(g, g - nozzleOut*(params->standoff - 2.0), (int)si);
         };
         auto polyOK=[&](const std::vector<Vec2>& ps)->bool{
             if(ps.empty()) return true;
@@ -11054,16 +11172,20 @@ static void spray_traj_core(
                         if(segCrossFace(prevG, g)) return bad("穿面", g, 0.0);
                         double d = clearMin3(g);
                         if(d < lim) return bad("净空", g, d);
+                        if(sprayRayBlocked(g)) return bad("喷束被遮挡", g, 0.0);
                         prevG = g;
                     }
                     Vec3 gEnd = gunOf2(ps[k]);
                     if(segCrossFace(prevG, gEnd)) return bad("穿面", gEnd, 0.0);
                     double d2 = clearMin3(gEnd);
                     if(d2 < lim) return bad("净空", gEnd, d2);
+                    if(sprayRayBlocked(gEnd)) return bad("喷束被遮挡", gEnd, 0.0);
                     continue;
                 }
-                double d0 = clearMin3(gunOf2(ps[k]));
-                if(d0 < lim) return bad("净空", gunOf2(ps[k]), d0);
+                const Vec3 g = gunOf2(ps[k]);
+                double d0 = clearMin3(g);
+                if(d0 < lim) return bad("净空", g, d0);
+                if(sprayRayBlocked(g)) return bad("喷束被遮挡", g, 0.0);
             }
             return true;
         };
@@ -11073,6 +11195,12 @@ static void spray_traj_core(
             return c;
         };
 
+        const bool canReplanSnake = tilted && needsCandidateCheck && segs2.size() > 1 &&
+            rowFootprint.size() == 1 && rowFootprint.front().size() == 4 &&
+            convexHull(rowFootprint.front()).size() == 4 && !sparseDisconnected[si] && !routeAroundVoid &&
+            std::adjacent_find(segs2.begin(), segs2.end(),
+                [](const Seg2& a, const Seg2& b){ return a.a.y >= b.a.y; }) == segs2.end();
+        const auto originalRows = canReplanSnake ? segs2 : std::vector<Seg2>{};
         bool alignedZigzag = false;
         if(!boundedRectangle && needsCandidateCheck && !sparseDisconnected[si] && !routeAroundVoid && segs2.size() > 1){
             // 矩形单片的行端收齐到“公共外沿”。
@@ -11158,9 +11286,12 @@ static void spray_traj_core(
                 std::vector<char> okv((size_t)ns+1, 1);
                 bool allOK = true;
                 int nFail=0;
+                Vec3 previousGun;
                 for(int k=0;k<=ns;++k){
                     const Vec3 g = gunOf2(sg.a + (sg.b-sg.a)*((double)k/(double)ns));
-                    if(clearMin3(g) < lim ||
+                    const bool crossing = tilted && k > 0 && segCrossFace(previousGun, g);
+                    previousGun = g;
+                    if(clearMin3(g) < lim || crossing || sprayRayBlocked(g) ||
                        (needsCandidateCheck && candidateHit(g, seg.preservedCarrier) == RayTarget::Blocked)){
                         okv[k]=0; allOK=false;
                         if(connDbg && nFail<2){
@@ -11193,33 +11324,95 @@ static void spray_traj_core(
                         si, nCut, nDrop, gunClearEff);
             }
         }
-        // ---- 转角半径自适应 ----
-        // gunClear 是**硬约束**：轨迹必须始终离工件 ≥ 该距离，不能因为达不到就抬枪断喷
-        // ——那是把"安全距离"当成了"放弃喷涂"的借口。正确做法是让转角收进安全域：
-        // 行端点已经按 gunClear(+1mm) 收缩过，落在安全域边界附近；折返弧向行外侧鼓
-        // turnR（=0.5×行距，行距 80 时 40mm），在腔内根本鼓不出去（端点距邻壁只剩
-        // 20.8mm，鼓 40mm 就穿墙 19mm），于是旧代码判定失败 → 抬枪绕行 → 轨迹碎片化。
-        // 这里改为在 [0, turnR] 上二分求**最大的可行半径**：能鼓多少鼓多少（半径越大
-        // 越平滑），鼓不动就一路缩到 0（R=0 即两个端点的中心直线，仍是连续喷涂）。
-        auto arcR=[&](Vec2 a, Vec2 b, Vec2 cr)->double{
-            const Vec2 mid=(a+b)*0.5;
-            if(polyOK(arcPoly(a,b,mid+cr*turnR))) return turnR;   // 满半径可过，最省
-            double lo=0.0, hi=turnR;
-            for(int it=0; it<6; ++it){                            // 6 次 → 分辨率 turnR/64
-                const double md=0.5*(lo+hi);
-                if(polyOK(arcPoly(a,b,mid+cr*md))) lo=md; else hi=md;
-            }
-            return lo;                                            // 0 = 只剩直连可用
-        };
-        auto emitAirPoint = [&](const Vec3& p){
-            const Vec3 offset = p - pl.c;
-            const double x=dot(offset,u), y=dot(offset,v);
-            traj2.push_back({{ca*x+sa*y,-sa*x+ca*y}, 0, dot(offset,pl.n)-params->standoff, 0});
-        };
-        // 面内换行沿用空移复核的枪体安全半径；严格候选面使用自己的空移门槛。
+
+        // 先布出枪位连续的规则蛇形，再按喷束遮挡控制开关枪。
+        // 只调整单一无孔轮廓，边行最多内移半个喷幅；已有的可喷长度用于约束新布局。
+        bool replannedZigzag = false;
         const double rowMoveClear = needsCandidateCheck ? std::max(moveClear, gunClearEff) : gunClearEff;
         auto clearRowMove = [&](const Vec3& a, const Vec3& b){
             return candidateSegmentClear(a, b, rowMoveClear);
+        };
+        auto sprayLinkLength = [&](Vec2 a, Vec2 b){
+            const Vec3 ga = gunOf2(a), gb = gunOf2(b);
+            const double length = len(gb-ga);
+            const int n = std::max(1, (int)std::ceil(length/std::min(2.0,pstep)));
+            int open = 0;
+            bool wasClear = false;
+            for(int i=0; i<=n; ++i){
+                const Vec3 g = ga+(gb-ga)*((double)i/n);
+                const bool clear = !sprayRayBlocked(g) && candidateHit(g,true) != RayTarget::Blocked;
+                if(clear && wasClear) ++open;
+                wasClear = clear;
+            }
+            return length*open/n;
+        };
+        if(canReplanSnake && !alignedZigzag){
+            const double firstY = originalRows.front().a.y, lastY = originalRows.back().a.y;
+            const double inset = std::min(fanR, (lastY-firstY)/(4.0*(originalRows.size()-1)));
+            double bestSpray = -fanR;
+            for(const auto& row : segs2) bestSpray += len2(row.b-row.a);
+            double bestInset = 1e30;
+            std::vector<Seg2> bestSnake;
+            for(double firstInset : {0.0, 0.5*inset, inset}){
+                for(double lastInset : {0.0, 0.5*inset, inset}){
+                    std::vector<double> ys;
+                    double lo = -1e30, hi = 1e30;
+                    for(size_t r=0; r<originalRows.size(); ++r){
+                        const auto& row = originalRows[r];
+                        const double t = (double)r/(originalRows.size()-1);
+                        const double y = firstY+firstInset + (lastY-lastInset-firstY-firstInset)*t;
+                        const auto intervals = clipRowByLoops(y,std::min(row.a.x,row.b.x),
+                                                                    std::max(row.a.x,row.b.x),rowFootprint);
+                        if(intervals.size() != 1){ hi = lo; break; }
+                        lo = std::max(lo, intervals.front().first);
+                        hi = std::min(hi, intervals.front().second);
+                        ys.push_back(y);
+                    }
+                    // 同一凸轮廓内的行和直折返全在实体内。
+                    if(hi-lo < std::max(0.5*L,10.0)) continue;
+                    for(bool reverse : {false,true}){
+                        std::vector<Seg2> snake;
+                        double sprayLength = 0.0;
+                        for(size_t r=0; r<ys.size(); ++r){
+                            const Vec2 left{lo,ys[r]}, right{hi,ys[r]};
+                            const bool backwards = ((r%2)!=0) != reverse;
+                            const Seg2 row = backwards ? Seg2{right,left} : Seg2{left,right};
+                            if(!clearRowMove(gunOf2(row.a),gunOf2(row.b)) ||
+                               (!snake.empty() && !clearRowMove(gunOf2(snake.back().b),gunOf2(row.a)))) break;
+                            sprayLength += sprayLinkLength(row.a,row.b);
+                            snake.push_back(row);
+                        }
+                        const double insets = firstInset+lastInset;
+                        if(snake.size() != ys.size() || sprayLength < bestSpray ||
+                           (sprayLength == bestSpray && insets >= bestInset)) continue;
+                        bestSpray = sprayLength;
+                        bestInset = insets;
+                        bestSnake = std::move(snake);
+                    }
+                }
+            }
+            if(!bestSnake.empty()){
+                segs2 = std::move(bestSnake);
+                alignedZigzag = replannedZigzag = true;
+                fprintf(stderr, "[traj] 面%zu: 遮挡后重排为 %zu 条直角往复扫描行，行长 %.1fmm，行距 %.1fmm\n",
+                        si,segs2.size(),len2(segs2[0].b-segs2[0].a),segs2[1].a.y-segs2[0].a.y);
+            }
+        }
+        // 优先使用最大的安全折返弧，弧线走不通时再尝试直线。
+        auto arcR=[&](Vec2 a, Vec2 b, Vec2 cr)->double{
+            const Vec2 mid=(a+b)*0.5;
+            if(polyOK(arcPoly(a,b,mid+cr*turnR))) return turnR;
+            double lo=0.0, hi=turnR;
+            for(int it=0; it<6; ++it){
+                const double md=0.5*(lo+hi);
+                if(polyOK(arcPoly(a,b,mid+cr*md))) lo=md; else hi=md;
+            }
+            return lo;
+        };
+        auto emitAirPoint = [&](const Vec3& p){
+            const Vec3 offset = p - pl.c - tiltOffset;
+            const double x=dot(offset,u), y=dot(offset,v);
+            traj2.push_back({{ca*x+sa*y,-sa*x+ca*y}, 0, dot(offset,pl.n)-params->standoff, 0});
         };
         auto rowAirRoute = [&](Vec2 from, Vec2 to)->std::vector<Vec3>{
             const Vec3 a=gunOf2(from), b=gunOf2(to);
@@ -11334,7 +11527,7 @@ static void spray_traj_core(
         int nShrink=0, nAirRecovery=0, nRowSkipped=0;
         const double gapHard = std::max(turnR*3.0, 3.0*L);
         const bool strict = sparseDisconnected[si] || routeAroundVoid;
-        auto connectRows = [&](const Seg2& row, Vec2 b){
+        auto connectRows = [&](const Seg2& row, Vec2 b, Vec2 nextEnd){
             const Vec2 a=row.b;
             if(boundedRectangle){
                 // 补全盒面裁过行端后，相邻行的端点可能错开大半个面。
@@ -11343,10 +11536,25 @@ static void spray_traj_core(
                 const double maxAlong = std::min(L, std::max(gunClearEff, 2.0*pstep));
                 if(std::fabs(b.x-a.x)>maxAlong || len2(b-a)>gapHard) return false;
             }
-            if(alignedZigzag){ sampleLine(a,b,1); return true; }
+            if(alignedZigzag){
+                sampleLine(a,b,1);
+                return true;
+            }
             if(strict || len2(b-a)>gapHard){
                 const int from=componentAt(a);
                 return from>=0 && from==componentAt(b) && connectOnPlane(a,b,rowFootprint[from]);
+            }
+            if(turnR <= 0.0 && std::fabs(a.y-b.y) > 1e-6){
+                const double direction = a.x-row.a.x;
+                if(direction*(nextEnd.x-b.x) >= 0.0) return false;
+                // 一条行较短时沿原扫描方向伸到同侧行端，再垂直跨行。
+                const double x = direction > 0.0 ? std::max(a.x,b.x) : std::min(a.x,b.x);
+                const Vec2 out{x,a.y}, in{x,b.y};
+                if(!polyOK({a,out,in,b})) return false;
+                if(len2(out-a) > 1e-6) sampleLine(a,out,1);
+                sampleLine(out,in,1);
+                if(len2(b-in) > 1e-6) sampleLine(in,b,1);
+                return true;
             }
             const Vec2 dir=norm2(a-row.a), cr{-dir.y,dir.x};
             const double radius=arcR(a,b,cr);
@@ -11371,14 +11579,14 @@ static void spray_traj_core(
                     fprintf(stderr, "[conn]   conn%zu->%zu gap=%.1f hard=%.1f\n",
                             i,j,len2(next.a-row.b),gapHard);
                 const bool preferReverse=len2(next.b-row.b)<len2(next.a-row.b);
-                if(boundedRectangle && preferReverse && connectRows(row,next.b)){
+                if(boundedRectangle && preferReverse && connectRows(row,next.b,next.a)){
                     std::swap(next.a,next.b);
                     break;
                 }
-                if(connectRows(row,next.a)) break;
+                if(connectRows(row,next.a,next.b)) break;
                 // 另一端很远时走关枪路线，避免沿扫描面斜穿整行开枪。
                 if(!(boundedRectangle && preferReverse) &&
-                   len2(next.b-row.b)<=gapHard && connectRows(row,next.b)){
+                   len2(next.b-row.b)<=gapHard && connectRows(row,next.b,next.a)){
                     std::swap(next.a,next.b);
                     break;
                 }
@@ -11436,8 +11644,7 @@ static void spray_traj_core(
             fprintf(stderr, "[换行] 面%zu: 关枪衔接 %d 处，断口续喷 %d 处（该处净空不足，行已保留并单独起喷，不丢面）\n",
                     si,nAirRecovery,nRowSkipped);
 
-        // 转 3D（用该平面自己的法向抬升，避免撞击凸起/侧壁）
-        Vec3 gun = pl.n*(-1.0);
+        const Vec3 gun = nozzleOut*(-1.0);
 
         // 实测覆盖只用于界面/面积统计，不决定开枪：布行完全按重建平面，
         // 能否喷由安全层（candidateHit 遮挡 + candidateSegmentClear 净空/穿件）判定。
@@ -11516,7 +11723,7 @@ static void spray_traj_core(
             };
             auto position = [&](const T2& t)->Vec3{
                 const Vec2 q = rotInv(t.p);
-                return pl.c + u*q.x + v*q.y + pl.n*(params->standoff + t.lift);
+                return pl.c + u*q.x + v*q.y + pl.n*(params->standoff + t.lift) + tiltOffset;
             };
             // 局部遮挡只关掉该段的喷枪，位置保持原样，关枪段同样复查净空。
             std::vector<unsigned char> blocked(traj2.size(), 0), hits(traj2.size(), 0);
@@ -11530,7 +11737,7 @@ static void spray_traj_core(
                 for(int j=1; j<=samples; ++j){
                     const Vec3 q = prev + (g-prev)*((double)j/samples);
                     const RayTarget hit = candidateHit(q, continuousRow);
-                    if(hit == RayTarget::Blocked){
+                    if(hit == RayTarget::Blocked || (replannedZigzag && sprayRayBlocked(q))){
                         blocked[k] = 1;
                         if(fromSpray) blocked[k-1] = 1;
                         break;
@@ -11620,7 +11827,7 @@ static void spray_traj_core(
                     const auto wps = rowAirRoute(from, to);
                     if(wps.empty()){ routed = false; break; }
                     for(const Vec3& p : wps){
-                        const Vec3 off = p - pl.c;
+                        const Vec3 off = p - pl.c - tiltOffset;
                         const double x = dot(off,u), y = dot(off,v);
                         rebuilt.push_back({{ca*x+sa*y, -sa*x+ca*y}, 0, dot(off,pl.n)-params->standoff, 0});
                     }
@@ -11658,7 +11865,7 @@ static void spray_traj_core(
             // 随行距放宽的端点贴合容差，导致同一块板 row=12 出、row=120 不出。
             const double rowQuota = (sprayTotal > 0 && !segs2.empty())
                 ? (double)sprayTotal / (double)segs2.size() : 0.0;
-            if(muted && continuousRow && rowQuota > 0 && (double)muted >= rowQuota){
+            if(muted && continuousRow && !replannedZigzag && rowQuota > 0 && (double)muted >= rowQuota){
                 fprintf(stderr, "[skip] 面%zu 连续蛇形候选未通过：%zu/%zu 点关枪（≥单行的 %.0f）\n",
                         si, muted, sprayTotal, rowQuota);
                 continue;
@@ -11703,7 +11910,7 @@ static void spray_traj_core(
             auto gunOfT=[&](const T2& t)->Vec3{
                 Vec2 w = rotInv(t.p);
                 Vec3 X = pl.c + u*w.x + v*w.y;
-                return X + pl.n*(params->standoff + t.lift);
+                return X + pl.n*(params->standoff + t.lift) + tiltOffset;
             };
             // 出口能力评分：与面间过渡"退出腿"同口径（法向退 + 抬到安全面的最小净空）
             auto exitScore=[&](const Vec3& e)->double{
@@ -11740,7 +11947,7 @@ static void spray_traj_core(
             Vec3 pEnd{ allPts.back().x, allPts.back().y, allPts.back().z };
             Vec2 q0 = rotInv(traj2[0].p);
             Vec3 X0 = pl.c + u*q0.x + v*q0.y;
-            Vec3 pStart = X0 + pl.n*params->standoff;
+            Vec3 pStart = X0 + nozzleOut*params->standoff;
 
             // 姿态必须跟着"腿"走：退出腿仍是上一面姿态，进入腿才是本面姿态。
             // 原来所有过渡点一律用 gun（本面），退枪点就提前换了姿态 —— 开口盒子实测
@@ -11758,7 +11965,7 @@ static void spray_traj_core(
             //    凸台，最差 0.38mm）。
             if(!needsCandidateCheck && !usedCandidateCheck &&
                tryShortFaceLink(pEnd, {-allPts.back().i,-allPts.back().j,-allPts.back().k},
-                                pStart, pl.n, allPts)){
+                                pStart, nozzleOut, allPts)){
                 // 短换面：枪不停，直接连过去（点已按点距铺好，kind=1 橙色过渡）
                 // 计数统一放在最后的过渡重建里，这里不重复加（默认会重建）
                 if(std::getenv("SPRAYTRAJ_TRANS_DBG"))
@@ -11813,7 +12020,7 @@ static void spray_traj_core(
                 //    原来只查了下降腿，complex 上进入腿沿法向走 100mm，中途擦过
                 //    一个凸台（实测最差 0.35mm，12 个点 <20mm），因为没人查。
                 if(legOK(Top, pStart)){
-                    pushMove(Top, pl.n);               // ④ 到顶空才转到本面姿态
+                    pushMove(Top, nozzleOut);          // ④ 到顶空才转到本面姿态
                 } else {
                     // 候选落点：沿法向由近到远 3 档 + 面内 8 个横向方位，逐条两腿验。
                     // 都不干净时取"最小净空最大"的那个 —— 宁可绕远，也不留一段 0.2mm
@@ -11844,8 +12051,8 @@ static void spray_traj_core(
                         consider(pStart + (inPlane*std::cos(th) + inPlane2*std::sin(th))*base);
                     }
                     const Vec3 Wtop = liftTo(bestW, sSafe);
-                    pushMove(Wtop, pl.n);
-                    if(len(bestW - pStart) > 1e-6) pushMove(bestW, pl.n);
+                    pushMove(Wtop, nozzleOut);
+                    if(len(bestW - pStart) > 1e-6) pushMove(bestW, nozzleOut);
                     if(std::getenv("SPRAYTRAJ_TRANS_DBG"))
                         fprintf(stderr, "[trans] 面%zu 降落改道 W=(%.1f,%.1f,%.1f) 最小净空 %.1f\n",
                                 si, bestW.x, bestW.y, bestW.z, bestScore);
@@ -11876,14 +12083,18 @@ static void spray_traj_core(
             if(!isBox) usedCandidateCheck = true;
             fprintf(stderr, "[gun] 面%zu 候选行复核通过，保留 %d 行\n", si, emittedRows);
         }
-        prevNormal = pl.n;
+        prevNormal = nozzleOut;
+        if(tilted)
+            fprintf(stderr, "[倾角] 面%zu 偏离面法向 %.1f°，距目标枪轴 %.1f°\n", si,
+                    std::acos(std::clamp(dot(pl.n, nozzleOut), -1.0, 1.0))/deg,
+                    std::acos(std::clamp(dot(aim, gun), -1.0, 1.0))/deg);
 
         const size_t faceBeg = allPts.size();          // 本面面内轨迹的起点（供最后重排）
         for(auto& t2 : traj2){
             Vec2 q = rotInv(t2.p);
             Vec3 X = pl.c + u*q.x + v*q.y;
-            Vec3 pos = X + pl.n*(params->standoff + t2.lift);
-            allPts.push_back({pos.x,pos.y,pos.z, gun.x,gun.y,gun.z, params->speed, t2.spray, t2.kind});
+            Vec3 pos = X + pl.n*(params->standoff + t2.lift) + tiltOffset;
+            allPts.push_back({pos.x,pos.y,pos.z, gun.x,gun.y,gun.z, params->speed, t2.spray, t2.kind, (int)si});
         }
         const bool preserveConnections=needsCandidateCheck || nAirRecovery>0;
         // 已验证的面内关枪连接要随本面保留，避免重排生成另外一条连接。
@@ -11893,7 +12104,7 @@ static void spray_traj_core(
                 if(!allPts[k].spray){ ++k; continue; }
                 const size_t begin = k++;
                 while(k<to && allPts[k].spray) ++k;
-                if(fanCoverOn) fanHarvest(begin,k,pl.n);
+                if(fanCoverOn) fanHarvest(begin,k,nozzleOut);
                 if(!preserveConnections) faceSpan.push_back({begin,k,si});
             }
             if(preserveConnections) faceSpan.push_back({from,to,si});
@@ -11964,7 +12175,7 @@ static void spray_traj_core(
     auto buildTrans = [&](const Vec3& pEnd, const Vec3& nEnd,
                           const Vec3& pStart, const Vec3& nStart,
                           TransitionLeg& exit, TransitionLeg& entry,
-                          std::vector<SprayTrajPoint>& out, int* nFixOut)->int{
+                          std::vector<PlannedPoint>& out, int* nFixOut)->int{
         out.clear();
         int code = 0;
         auto pushMove=[&](const Vec3& p, const Vec3& nrm){
@@ -12154,7 +12365,7 @@ static void spray_traj_core(
 
     // 过渡折线的实际长度（含最后一段"最后一个航点 → 面首点"）。
     auto transLen=[&](const Vec3& pEnd, const Vec3& pStart,
-                      const std::vector<SprayTrajPoint>& out)->double{
+                      const std::vector<PlannedPoint>& out)->double{
         double s = 0.0; Vec3 c = pEnd;
         for(const auto& p : out){
             Vec3 q{p.x,p.y,p.z};
@@ -12227,7 +12438,7 @@ static void spray_traj_core(
             std::vector<TransitionLeg> exitLegs(S2), entryLegs(S2);
             {
                 ProfStage psCost("5.真实过渡代价");
-                std::vector<SprayTrajPoint> tmp;
+                std::vector<PlannedPoint> tmp;
                 for(int i=0;i<N;++i) for(int oi=0;oi<2;++oi){
                     const Vec3 pe = oi ? P0(i) : P1(i);
                     const Vec3 ne = oi ? N0(i) : N1(i);
@@ -12326,9 +12537,9 @@ static void spray_traj_core(
             }
 
             // ---- 重建：按新顺序 [过渡] + [面内轨迹]，反走时连区间一起倒序 ----
-            std::vector<SprayTrajPoint> rebuilt;
+            std::vector<PlannedPoint> rebuilt;
             rebuilt.reserve(allPts.size());
-            std::vector<SprayTrajPoint> buf;
+            std::vector<PlannedPoint> buf;
             Vec3 pe{0,0,0}, ne{0,0,1}; int prevState = -1;
             double airNew = 0.0; int nFix = 0, nBad = 0;
             for(size_t k=0;k<ord.size();++k){
@@ -12412,7 +12623,7 @@ static void spray_traj_core(
         // ① 删零长段：实测 box 240 个、complex 62、cao 44、tr 42、bin 18。
         //    控制器的速度规划在这里会除零，KUKA/ABB 直接报 "motion not possible"。
         //    只删"与上一点 spray 状态相同"的，保留状态切换点，否则会破坏空移语义。
-        std::vector<SprayTrajPoint> q;
+        std::vector<PlannedPoint> q;
         q.reserve(allPts.size());
         int nDup = 0;
         for(const auto& p : allPts){
@@ -12441,13 +12652,15 @@ static void spray_traj_core(
                 const double dx=a.x-b.x, dy=a.y-b.y, dz=a.z-b.z;
                 return std::sqrt(dx*dx+dy*dy+dz*dz);
             };
-            std::vector<SprayTrajPoint> out;
+            std::vector<PlannedPoint> out;
             out.reserve(q.size());
             const double denseThr = 0.5*pstep;
             size_t i = 0;
             while(i < q.size()){
                 size_t b = i;
-                while(b+1 < q.size() && d3(q[b], q[b+1]) < denseThr) ++b;
+                while(b+1 < q.size() && q[b].face == q[b+1].face &&
+                      q[b].spray == q[b+1].spray && q[b].kind == q[b+1].kind &&
+                      d3(q[b], q[b+1]) < denseThr) ++b;
                 if(b > i){
                     double tot = 0.0;
                     for(size_t k=i;k<b;++k) tot += d3(q[k], q[k+1]);
@@ -12468,7 +12681,8 @@ static void spray_traj_core(
                                 out.push_back({ q[k].x + (q[k+1].x-q[k].x)*t,
                                                 q[k].y + (q[k+1].y-q[k].y)*t,
                                                 q[k].z + (q[k+1].z-q[k].z)*t,
-                                                ii, jj, kk, q[k].speed, q[k].spray, q[k].kind });
+                                                ii, jj, kk, q[k].speed, q[k].spray, q[k].kind,
+                                                sharedFace(q[k],q[k+1]) });
                                 target += pstep;
                                 ++nRe;
                             }
@@ -12495,13 +12709,13 @@ static void spray_traj_core(
         // 新的发卡弯（实测单遍只抓到 1 处，实际有十几处）。每轮至少删一个就继续，
         // 6 轮足够收敛，也避免病态数据上死循环。
         for(int iter=0; iter<6 && q.size()>3; ++iter){
-            std::vector<SprayTrajPoint> cur;
+            std::vector<PlannedPoint> cur;
             cur.reserve(q.size());
             cur.push_back(q[0]);
             int removed = 0;
             for(size_t i=1;i+1<q.size();++i){
                 const SprayTrajPoint& A=q[i-1];
-                const SprayTrajPoint& P=q[i];
+                const PlannedPoint& P=q[i];
                 const SprayTrajPoint& B=q[i+1];
                 if(!(A.spray==1 && P.spray==1 && B.spray==1)){ cur.push_back(P); continue; }
                 Vec3 a{P.x-A.x, P.y-A.y, P.z-A.z};
@@ -12533,7 +12747,7 @@ static void spray_traj_core(
             }
             cur.push_back(q.back());
             // 删除后可能出现重复点，顺手压掉（同 spray 才压，保状态切换点）
-            std::vector<SprayTrajPoint> ded;
+            std::vector<PlannedPoint> ded;
             ded.reserve(cur.size());
             for(const auto& p : cur){
                 if(!ded.empty()){
@@ -12559,6 +12773,21 @@ static void spray_traj_core(
     //   全都不行才退回原路径并告警（留给 safety 层兜底）。
     // 候选途径（按代价从低到高）：直连 / 反向退出 / 抬升三档 / 左右各 3 档侧绕。
     // 绕行长度上限 = 原路径长度 × 2（用户 2026-10-29 拍板），超限视为不可达，不做无限绕远。
+    constexpr double plannedAxisStepDeg = 3.0;
+    auto slerpU = [tiltK](const Vec3& a, const Vec3& b, double t)->Vec3{
+        const double c = std::clamp(dot(a, b), -1.0, 1.0);
+        const double th = std::acos(c);
+        if(th < 1e-6) return norm(a);
+        if(th > 3.141592653589793 - 1e-3){
+            Vec3 ax = tiltK > 0.0 ? norm(b - a*c) : Vec3{};
+            if(len(ax) < 1e-9)
+                ax = norm(cross(a, (std::fabs(a.z) < 0.9) ? Vec3{0,0,1} : Vec3{1,0,0}));
+            const double angle = (tiltK > 0.0 ? th : 3.141592653589793) * t;
+            return norm(a*std::cos(angle) + ax*std::sin(angle));
+        }
+        const double s = std::sin(th);
+        return norm(a*(std::sin((1.0 - t)*th)/s) + b*(std::sin(t*th)/s));
+    };
     {
         ProfStage ps("6.空移重规划");
         double mvStep = pstep;
@@ -12566,7 +12795,7 @@ static void spray_traj_core(
             double v = atof(e);
             if(v > 0.5) mvStep = v;
         }
-        const double kStepDeg   = 5.0;   // 空移相邻点姿态转角上限（度/点）
+        const double kStepDeg = tiltK > 0.0 ? plannedAxisStepDeg : 5.0;
         double kMaxDetour = 2.0;         // 换途经的长度上限系数（用户 2026-10-29 拍板 2 倍）
         if(const char* e = std::getenv("SPRAYTRAJ_MOVE_DETOUR")){
             double v = atof(e);
@@ -12596,23 +12825,6 @@ static void spray_traj_core(
             }
             return mn;
         };
-        // 单位向量球面插值（姿态）：两端近似反向时绕固定轴转，避免过零退化。
-        auto slerpU = [&](const Vec3& a, const Vec3& b, double t)->Vec3{
-            double c = std::max(-1.0, std::min(1.0, dot(a, b)));
-            const double th = std::acos(c);
-            Vec3 r;
-            if(th < 1e-6){
-                r = a;
-            } else if(th > 3.141592653589793 - 1e-3){
-                Vec3 ax = norm(cross(a, (std::fabs(a.z) < 0.9) ? Vec3{0,0,1} : Vec3{1,0,0}));
-                const double an = 3.141592653589793 * t;
-                r = a*std::cos(an) + ax*std::sin(an);
-            } else {
-                const double s = std::sin(th);
-                r = a*(std::sin((1.0 - t)*th)/s) + b*(std::sin(t*th)/s);
-            }
-            return norm(r);
-        };
         // 沿折线按弧长插值；**逐段插值、强制保留每个折线顶点**。
         // 不能做"整段等距重采样"：等距点会跳过直角拐点，把"退出→抬升→平移→下降"
         // 折成一条斜线，等于把避障路径拉直（可能直接穿件）。
@@ -12638,7 +12850,7 @@ static void spray_traj_core(
             return L;
         };
 
-        std::vector<SprayTrajPoint> merged;
+        std::vector<PlannedPoint> merged;
         merged.reserve(allPts.size()*2);
         int nSeg = 0, nReplan = 0, nFail = 0;
         double minClearAll = 1e30, maxStepDeg = 0.0, maxDetourRatio = 1.0;
@@ -12656,8 +12868,8 @@ static void spray_traj_core(
                 i = j; continue;
             }
             ++nSeg;
-            const SprayTrajPoint& P0 = allPts[i-1];       // 起点 = 上一面喷涂末点
-            const SprayTrajPoint& P1 = allPts[j];         // 终点 = 下一面喷涂首点
+            const PlannedPoint& P0 = allPts[i-1];       // 起点 = 上一段喷涂末点
+            const PlannedPoint& P1 = allPts[j];         // 终点 = 下一段喷涂首点
             const Vec3 A{P0.x,P0.y,P0.z}, B{P1.x,P1.y,P1.z};
             const Vec3 ijkA{P0.i,P0.j,P0.k}, ijkB{P1.i,P1.j,P1.k};
             const Vec3 nA{-ijkA.x,-ijkA.y,-ijkA.z}, nB{-ijkB.x,-ijkB.y,-ijkB.z};
@@ -12782,7 +12994,7 @@ static void spray_traj_core(
                 const double dg = std::acos(std::max(-1.0, std::min(1.0, dot(prevG, g)))) * 57.29577951308232;
                 maxStepDeg = std::max(maxStepDeg, dg);
                 prevG = g;
-                merged.push_back({rs[k].x, rs[k].y, rs[k].z, g.x, g.y, g.z, P0.speed, 0});
+                merged.push_back({rs[k].x, rs[k].y, rs[k].z, g.x, g.y, g.z, P0.speed, 0, 0, sharedFace(P0,P1)});
                 ++nIns;
             }
             i = j;
@@ -12823,15 +13035,15 @@ static void spray_traj_core(
             if(v > 0.5) mvStep = v;
         }
         const int kMaxInsPerGap = 4000;      // 单段插点上限，防病态数据炸内存
-        std::vector<SprayTrajPoint> dense;
+        std::vector<PlannedPoint> dense;
         dense.reserve(allPts.size() * 2);
         long long nIns = 0;
         int nGap = 0;
         for(size_t k = 0; k < allPts.size(); ++k){
-            const SprayTrajPoint& A = allPts[k];
+            const PlannedPoint& A = allPts[k];
             dense.push_back(A);
             if(k + 1 >= allPts.size()) break;
-            const SprayTrajPoint& B = allPts[k + 1];
+            const PlannedPoint& B = allPts[k + 1];
             if(A.spray != 0 && B.spray != 0) continue;      // 纯喷涂段：本来就密，不动
             const double dx = B.x - A.x, dy = B.y - A.y, dz = B.z - A.z;
             const double d = std::sqrt(dx*dx + dy*dy + dz*dz);
@@ -12878,7 +13090,7 @@ static void spray_traj_core(
                 if(nn > 1e-9){ ii /= nn; jj /= nn; kk /= nn; }
                 else         { ii = A.i; jj = A.j; kk = A.k; }
                 dense.push_back({ A.x + dx * f, A.y + dy * f, A.z + dz * f,
-                                  ii, jj, kk, A.speed, 0 });
+                                  ii, jj, kk, A.speed, 0, 0, sharedFace(A,B) });
                 ++nIns;
             }
         }
@@ -12888,6 +13100,176 @@ static void spray_traj_core(
                     nGap, nIns, mvStep, allPts.size(), dense.size());
             allPts.swap(dense);
         }
+    }
+
+    if(allPts.size() > 1){
+        auto positionOf = [](const PlannedPoint& p){ return Vec3{p.x, p.y, p.z}; };
+        auto axisOf = [](const PlannedPoint& p){ return norm(Vec3{p.i, p.j, p.k}); };
+        auto poseAt = [&](const PlannedPoint& a, const PlannedPoint& b, double t, const Vec3& pos){
+            const Vec3 axis = slerpU(axisOf(a), axisOf(b), t);
+            PlannedPoint point = t < 0.5 ? a : b;
+            point.x = pos.x; point.y = pos.y; point.z = pos.z;
+            point.i = axis.x; point.j = axis.y; point.k = axis.z;
+            return point;
+        };
+        auto sameProcess = [](const PlannedPoint& a, const PlannedPoint& b){
+            return a.spray == b.spray && a.speed == b.speed;
+        };
+        auto checkedChord = [&](const Vec3& a, const Vec3& b, bool spray){
+            const double clearance = spray ? gunClearEff : std::max(moveClear, gunClearEff);
+            return usedCandidateCheck ? candidateSegmentClear(a, b, clearance)
+                                      : segClearGe(a, b, clearance) && !segCrossFace(a, b);
+        };
+
+        // 先圆滑换面短接与喷涂行的锐角。只沿接头两侧的直线回退，保留工艺边界和两侧切线。
+        std::vector<PlannedPoint> rounded;
+        rounded.reserve(allPts.size());
+        const double blendReach = std::min(4.0*pstep, 0.16*params->standoff);
+        size_t lastBlendEnd = 0;
+        int blends = 0;
+        for(size_t i=0; i<allPts.size(); ++i){
+            const auto& p = allPts[i];
+            rounded.push_back(p);
+            if(i == 0 || i+1 == allPts.size() || !p.spray) continue;
+            const auto& prev = allPts[i-1];
+            const auto& next = allPts[i+1];
+            if((prev.kind == p.kind && p.kind == next.kind) ||
+               !sameProcess(prev, p) || !sameProcess(p, next)) continue;
+            const Vec3 corner = positionOf(p);
+            const Vec3 incoming = norm(corner-positionOf(prev));
+            const Vec3 outgoing = norm(positionOf(next)-corner);
+            if(dot(incoming, outgoing) >= 0.0) continue;
+            auto onLeg = [&](size_t j, const Vec3& direction){
+                const Vec3 delta = positionOf(allPts[j])-corner;
+                return sameProcess(p, allPts[j]) && len(delta) <= blendReach+1e-8 &&
+                       dot(delta, direction) >= 0.985*len(delta);
+            };
+            size_t left = i, right = i;
+            while(left > lastBlendEnd && onLeg(left-1, incoming*(-1.0))) --left;
+            while(right+1 < allPts.size() && onLeg(right+1, outgoing)) ++right;
+            const Vec3 start = positionOf(allPts[left]), end = positionOf(allPts[right]);
+            if(std::min(len(start-corner), len(end-corner)) < 1.5*pstep) continue;
+            const int samples = std::max(4, (int)std::ceil((len(start-corner)+len(end-corner)) /
+                                                           std::min(0.5*pstep, 1.0)));
+            std::vector<PlannedPoint> blend{allPts[left]};
+            for(int j=1; j<=samples; ++j){
+                const double t = (double)j/samples, u = 1.0-t;
+                const Vec3 pos = start*(u*u) + corner*(2*t*u) + end*(t*t);
+                if(!checkedChord(positionOf(blend.back()), pos, true)) break;
+                blend.push_back(j == samples ? allPts[right] : poseAt(allPts[left], allPts[right], t, pos));
+            }
+            if(blend.size() != (size_t)samples+1) continue;
+            rounded.resize(rounded.size()-(i-left+1));
+            rounded.insert(rounded.end(), blend.begin(), blend.end());
+            i = lastBlendEnd = right;
+            ++blends;
+        }
+        allPts.swap(rounded);
+
+        // 拼接完成后统一采样。显示用的 kind 和面编号不切段；开关枪、速度和必须保留的折点是锚点。
+        // 通常按弧长计算，枪轴转得更快的局部按 3° 上限加密，避免等距采样后重新出现姿态跳变。
+        const double axisStep = plannedAxisStepDeg*deg;
+        std::vector<double> arc(allPts.size(), 0.0);
+        for(size_t i=1; i<allPts.size(); ++i){
+            const auto& a = allPts[i-1];
+            const auto& b = allPts[i];
+            const double distance = len(positionOf(b)-positionOf(a));
+            const Vec3 ga = axisOf(a), gb = axisOf(b);
+            const double turn = std::atan2(len(cross(ga, gb)), dot(ga, gb));
+            arc[i] = arc[i-1] + (tiltK > 0.0 ? std::max(distance, pstep*turn/axisStep) : distance);
+        }
+        std::vector<PlannedPoint> sampled{allPts.front()}, span;
+        sampled.reserve(allPts.size());
+        auto sampleSpan = [&](size_t begin, size_t end)->size_t{
+            const double length = arc[end]-arc[begin];
+            const size_t steps = std::max<size_t>(1, (size_t)std::ceil(length/pstep-1e-9));
+            size_t edge = begin+1, pending = begin+1;
+            span.clear();
+            const PlannedPoint* last = &allPts[begin];
+            for(size_t j=1; j<=steps; ++j){
+                const double target = arc[begin]+length*((double)j/steps);
+                while(edge < end && arc[edge] <= target) ++edge;
+                const double width = arc[edge]-arc[edge-1];
+                const double t = width > 1e-12 ? std::clamp((target-arc[edge-1])/width, 0.0, 1.0) : 0.0;
+                const Vec3 a = positionOf(allPts[edge-1]), b = positionOf(allPts[edge]);
+                const PlannedPoint point = j == steps ? allPts[end] : poseAt(allPts[edge-1], allPts[edge], t, a+(b-a)*t);
+                const Vec3 start = positionOf(*last), finish = positionOf(point), chord = finish-start;
+                const double squared = dot(chord, chord);
+                const size_t limit = j == steps ? end : edge;
+                size_t worst = begin;
+                double deviation = 0.0;
+                for(; pending < limit; ++pending){
+                    const Vec3 offset = positionOf(allPts[pending])-start;
+                    const double f = squared > 1e-12 ? std::clamp(dot(offset, chord)/squared, 0.0, 1.0) : 0.0;
+                    const double error = len(offset-chord*f);
+                    if(error > deviation){ deviation = error; worst = pending; }
+                }
+                if(deviation > 0.75 || (deviation > 1e-6 && !checkedChord(start, finish, point.spray != 0)))
+                    return worst;
+                span.push_back(point);
+                last = &span.back();
+            }
+            return end;
+        };
+        int retainedCorners = 0;
+        for(size_t begin=0; begin<allPts.size();){
+            size_t end = begin;
+            while(end+1 < allPts.size() && sameProcess(allPts[end], allPts[end+1]) &&
+                  len(positionOf(allPts[end+1])-positionOf(allPts[end])) > 1e-6) ++end;
+            if(begin > 0) sampled.push_back(allPts[begin]);
+            std::vector<std::pair<size_t, size_t>> spans;
+            if(begin < end) spans.emplace_back(begin, end);
+            while(!spans.empty()){
+                const auto [first, last] = spans.back();
+                spans.pop_back();
+                const size_t split = sampleSpan(first, last);
+                if(split == last){
+                    sampled.insert(sampled.end(), span.begin(), span.end());
+                } else {
+                    ++retainedCorners;
+                    spans.emplace_back(split, last);
+                    spans.emplace_back(first, split);
+                }
+            }
+            begin = end+1;
+        }
+        fprintf(stderr, "[等距] 目标 %.2fmm · 换面圆滑 %d 处 · 保留折点 %d 处 · %zu → %zu 点\n",
+                pstep, blends, retainedCorners, allPts.size(), sampled.size());
+        allPts.swap(sampled);
+    }
+
+    if(tiltK > 0.0 && allPts.size() > 1){
+        // 转角重采样和换面短接也可能产生长步。细分现有线段，不移动喷涂端点。
+        std::vector<PlannedPoint> continuous;
+        continuous.reserve(allPts.size());
+        continuous.push_back(allPts.front());
+        const double axisStep = plannedAxisStepDeg * deg;
+        for(size_t k = 1; k < allPts.size(); ++k){
+            const auto& a = allPts[k-1];
+            const auto& b = allPts[k];
+            const Vec3 start{a.x, a.y, a.z}, delta{b.x-a.x, b.y-a.y, b.z-a.z};
+            const Vec3 ga = norm({a.i, a.j, a.k}), gb = norm({b.i, b.j, b.k});
+            const double distance = len(delta);
+            const double angle = std::atan2(len(cross(ga, gb)), dot(ga, gb));
+            const double required = std::max(distance/pstep, angle/axisStep);
+            if(!std::isfinite(required) || required > 4000.0 || (distance < 1e-6 && angle > axisStep)){
+                err = "第 " + std::to_string(k+1) + " 点无法连续衔接，请检查换面路径";
+                res.error = _strdup(err.c_str());
+                return;
+            }
+            const int segments = std::max(1, (int)std::ceil(required - 1e-9));
+            const bool spray = a.spray && b.spray;
+            const int kind = spray ? std::max(a.kind, b.kind) : 0;
+            for(int j = 1; j < segments; ++j){
+                const double f = (double)j/segments;
+                const Vec3 pos = start + delta*f;
+                const Vec3 axis = slerpU(ga, gb, f);
+                continuous.push_back({pos.x, pos.y, pos.z, axis.x, axis.y, axis.z, a.speed, spray, kind,
+                                      sharedFace(a,b)});
+            }
+            continuous.push_back(b);
+        }
+        allPts.swap(continuous);
     }
 
     if(allPts.empty()){
@@ -12935,9 +13317,21 @@ static void spray_traj_core(
 
     // 写回结果数组
     int cnt=(int)allPts.size();
-    res.points=(SprayTrajPoint*)malloc(sizeof(SprayTrajPoint)*cnt);
+    // 面编号放在点数组后面，公共点结构和结果结构的 ABI 保持原布局。
+    res.points=(SprayTrajPoint*)malloc((sizeof(SprayTrajPoint)+sizeof(int))*(size_t)cnt);
+    if(!res.points){
+        res.error = _strdup("轨迹点分配失败");
+        return;
+    }
     res.count=cnt;
-    std::memcpy(res.points, allPts.data(), sizeof(SprayTrajPoint)*cnt);
+    int* faceIds = reinterpret_cast<int*>(res.points+cnt);
+    std::vector<int> reportIndex(segs.size(), -1);
+    for(size_t i=0; i<planeSeg.size(); ++i) reportIndex[(size_t)planeSeg[i]] = (int)i;
+    for(int i=0; i<cnt; ++i){
+        res.points[i] = allPts[(size_t)i];
+        const int seg = allPts[(size_t)i].face;
+        faceIds[i] = seg >= 0 ? reportIndex[(size_t)seg] : -1;
+    }
 
     // ---- 出口：把内部（up=+Z）坐标系逆变换回世界系 ----
     // 轨迹点/枪轴、面法向/质心/局部基/重建面顶点、总法向与质心，全部要转。
@@ -12996,16 +13390,16 @@ static void spray_traj_core(
 // 全程只写 out，不产生按值返回的大结构体：调用方（P/Invoke 或栈上局部）
 // 只需要一块 289KB 的结果区，栈占用与改造前一致。
 static void run_with_retry(const double* xyz, int n, const SprayTrajParams* params,
-                           SprayTrajResult* out)
+                           SprayTrajResult* out, Vec3 aim = {}, double tiltK = 0.0)
 {
     TrajectoryFailure failure;
     auto runAttempt = [&](){
-        spray_traj_core(xyz, n, params, out, failure, true);
+        spray_traj_core(xyz, n, params, out, failure, true, aim, tiltK);
         if(failure == TrajectoryFailure::CandidatePath){
             // 新候选加入后整条路径未通过，恢复原有验收流程，保住原来能喷的面。
             fprintf(stderr, "[gun] 新候选路径复核失败，按原有验收流程重新布行\n");
             spray_traj_free(out);
-            spray_traj_core(xyz, n, params, out, failure, false);
+            spray_traj_core(xyz, n, params, out, failure, false, aim, tiltK);
         }
     };
     runAttempt();
@@ -13023,7 +13417,7 @@ static void run_with_retry(const double* xyz, int n, const SprayTrajParams* para
             fprintf(stderr, "[重规划] 按 %.1fmm 行距重排盒面（原设定 %.1fmm）\n",
                     retry.scanRowSpacing, params->scanRowSpacing);
             spray_traj_free(out);
-            spray_traj_core(xyz, n, &retry, out, failure, true);
+            spray_traj_core(xyz, n, &retry, out, failure, true, aim, tiltK);
         }
     }
     // 自动体素档位可能将薄壳切成两层，退一档重试。保留用户显式设置的体素档位。
@@ -13052,11 +13446,102 @@ SPRAYTRAJ_API SprayTrajResult spray_traj_generate(
     return r;
 }
 
+SPRAYTRAJ_API SprayTrajResult spray_traj_generate_tilted(
+    const double* xyz, int n, const SprayTrajParams* params,
+    const double* aimXYZ, double tiltK)
+{
+    SprayTrajResult r;
+    const Vec3 aim = aimXYZ ? Vec3{aimXYZ[0], aimXYZ[1], aimXYZ[2]} : Vec3{};
+    const double aimLen = len(aim);
+    if(!std::isfinite(tiltK) || tiltK < 0.0 || tiltK >= 90.0 ||
+       (tiltK > 0.0 && (!std::isfinite(aimLen) || aimLen <= 1e-9))){
+        std::memset(&r, 0, sizeof(r));
+        r.error = _strdup("规划倾角系数 K 须在 [0, 90) 内，启用时须提供有效目标枪轴");
+        return r;
+    }
+    run_with_retry(xyz, n, params, &r, aim, tiltK);
+    return r;
+}
+
+// ---- 统一规划入口：由 basePose + 基准模式派生目标枪轴（复刻查看器 BuildTiltRefVector）----
+// bp = T_base_in_cloud（4×4 行主序）。前三列是"基座三轴在点云系的指向"：
+//   ax = (bp[0],bp[4],bp[8])   ay = (bp[1],bp[5],bp[9])   az = (bp[2],bp[6],bp[10])
+// 平移 bp[3],bp[7],bp[11] = 基座原点在点云系的位置（mode 0/6 用于质心方向）。
+static Vec3 viewer_aim_from_base_pose(const double* bp, int mode, const double* xyz, int n)
+{
+    const Vec3 ax{bp[0], bp[4], bp[8]};
+    const Vec3 ay{bp[1], bp[5], bp[9]};
+    const Vec3 az{bp[2], bp[6], bp[10]};
+    auto neg = [](const Vec3& v){ return Vec3{-v.x, -v.y, -v.z}; };
+    switch (mode) {
+        case 1: return ax;
+        case 2: return neg(ax);
+        case 3: return ay;
+        case 4: return neg(ay);   // 查看器默认项：基座 −Y
+        case 5: return az;
+        default: break;           // 0 / 6：按工件质心方向
+    }
+    double cx=0, cy=0, cz=0;
+    const int step = std::max(1, n/4000);
+    int cnt = 0;
+    for (int i=0;i<n;i+=step){ cx+=xyz[3*i]; cy+=xyz[3*i+1]; cz+=xyz[3*i+2]; ++cnt; }
+    if (cnt == 0) return ax;
+    cx/=cnt; cy/=cnt; cz/=cnt;
+    const Vec3 d{cx-bp[3], cy-bp[7], cz-bp[11]};
+    const double bx = dot(d, ax), by = dot(d, ay);
+    if (mode == 6) {
+        const double hl = std::sqrt(bx*bx + by*by);
+        if (hl > 1e-6)
+            return norm(Vec3{(bx*ax.x+by*ay.x)/hl, (bx*ax.y+by*ay.y)/hl, (bx*ax.z+by*ay.z)/hl});
+    }
+    return bx >= 0 ? ax : neg(ax);
+}
+
+SPRAYTRAJ_API int spray_traj_plan_once(
+    const double* xyz, int n, const SprayTrajParams* params,
+    const double* basePose16, int aimRefMode, double tiltK,
+    SprayTrajResult* out)
+{
+    if (!xyz || !params || !out || n <= 0) return -1;
+    if (!std::isfinite(tiltK) || tiltK < 0.0 || tiltK >= 90.0) {
+        std::memset(out, 0, sizeof(*out));
+        out->error = _strdup("规划倾角系数 K 须在 [0, 90) 内");
+        return 1;
+    }
+    // 可喷侧恒定 = 相机系 −Z：清掉带外 SPRAYTRAJ_UP，杜绝基座系口径混入生成层。
+    // 查看器从不设该变量；本接口把这条口径固化进 DLL，双方调用即完全一致。
+#ifdef _WIN32
+    _putenv_s("SPRAYTRAJ_UP", "");
+#else
+    unsetenv("SPRAYTRAJ_UP");
+#endif
+    Vec3 aim{};
+    if (tiltK > 0.0 && basePose16)
+        aim = viewer_aim_from_base_pose(basePose16, aimRefMode, xyz, n);
+    run_with_retry(xyz, n, params, out, aim, tiltK);
+    return out->error ? 1 : 0;
+}
+
+SPRAYTRAJ_API SprayTrajResult spray_traj_plan_once_ret(
+    const double* xyz, int n, const SprayTrajParams* params,
+    const double* basePose16, int aimRefMode, double tiltK)
+{
+    SprayTrajResult r;
+    spray_traj_plan_once(xyz, n, params, basePose16, aimRefMode, tiltK, &r);
+    return r;
+}
+
 SPRAYTRAJ_API void spray_traj_free(SprayTrajResult* res){
     if(!res) return;
     if(res->points) free(res->points);
     if(res->error)  free((void*)res->error);
     res->points=nullptr; res->error=nullptr; res->count=0;
+}
+
+SPRAYTRAJ_API void spray_traj_copy_face_ids(const SprayTrajResult* res, int* faceIds){
+    if(!res || !res->points || !faceIds || res->count <= 0) return;
+    const int* ids = reinterpret_cast<const int*>(res->points+res->count);
+    std::copy_n(ids,res->count,faceIds);
 }
 
 // ---- C# 友好入口（2026-11-05 接入 SprayVisionSimple 时新增）----
