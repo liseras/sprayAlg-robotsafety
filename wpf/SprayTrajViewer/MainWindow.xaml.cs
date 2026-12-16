@@ -380,6 +380,22 @@ namespace SprayTrajViewer
             // --reach 0：不要求可达，只查几何（等价于取消勾选「要求可达」，与 spray_safety -reach 0 一致）。
             // 不传该参数 = 保持界面默认（勾选），所以历史脚本的验收结果不会变。
             if (o.TryGetValue("reach", out v)) ChkRequireReach.IsChecked = !(int.TryParse(v, out var rq) && rq == 0);
+            // --station 1 --station-xi -300 --station-xmax 900 --station-margin 20 --station-dir 1,0,0
+            // 站窗执行位规划：轨迹/安全层按站窗入口首点重规划，导出的位姿与关节即执行位。
+            if (o.TryGetValue("station", out v)) ChkStationWindow.IsChecked = v != "0";
+            if (o.TryGetValue("station-xi", out v)) TxtStationXiMin.Text = v;
+            if (o.TryGetValue("station-xmax", out v)) TxtStationXiMax.Text = v;
+            if (o.TryGetValue("station-margin", out v)) TxtStationMargin.Text = v;
+            if (o.TryGetValue("station-dir", out v))
+            {
+                var parts = v.Split(',', StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length == 3)
+                {
+                    TxtStationDirX.Text = parts[0].Trim();
+                    TxtStationDirY.Text = parts[1].Trim();
+                    TxtStationDirZ.Text = parts[2].Trim();
+                }
+            }
             // --fast 0|1：姿态求解策略（等价于勾选/取消「单次逆解」，与 spray_safety -fast 一致）。
             // 不传 = 保持界面默认（勾选 = 单次逆解）。
             if (o.TryGetValue("fast", out v)) ChkFastPose.IsChecked = !(int.TryParse(v, out var fp) && fp == 0);
@@ -1273,6 +1289,147 @@ namespace SprayTrajViewer
 
             // ---------- 步骤 5：互逆自检 ----------
             VerifyPosePair(basePoseOut, exportOut);
+        }
+
+        // ══════════════════════════════════════════════════════════════════
+        //  站窗执行位平移：把「出云位置的工件」搬到「站窗入口首点」
+        //
+        //  喷涂件随皮带移动：点云出来那一刻机器人还够不到，要等工件走进站窗才可以喷。
+        //  算法层轨迹永远在出云位置生成，安全层如果也拿这个位置规划，关节/姿态全是错的——
+        //  真机上就是"关节乱摆、走着走着大反转、控制器报笛卡尔经过奇异点"。
+        //
+        //  做法（与手眼/可达位平移同一套机制）：不动相机系的点云和轨迹，只改"工件相对基座
+        //  在哪"。沿基座系 û 求 Δ = (ξmin + 余量) − ξfirst(轨迹首点投影)，得到基座系平移
+        //  shift = Δ·û，叠加到 exportPose 的平移列，再用 BuildBasePose 反解出互逆 basePose。
+        //  这样安全层在站窗入口位置规划，导出的位姿/关节就是真正执行时那一份。
+        // ══════════════════════════════════════════════════════════════════
+
+        /// <summary>站窗沿 û 的单位方向（基座系）。返回 false 表示配置无效。</summary>
+        bool TryStationDir(out double ux, out double uy, out double uz)
+        {
+            ux = ParseDouble(TxtStationDirX?.Text, 1);
+            uy = ParseDouble(TxtStationDirY?.Text, 0);
+            uz = ParseDouble(TxtStationDirZ?.Text, 0);
+            double n = Math.Sqrt(ux * ux + uy * uy + uz * uz);
+            if (n < 1e-9) return false;
+            ux /= n; uy /= n; uz /= n;
+            return true;
+        }
+
+        /// <summary>
+        /// 计算站窗平移量（基座系）。必须在安全评估前调用；结果写进 _stationShiftBase / _stationShiftValid。
+        /// <para>几何口径：轨迹首点在基座系的投影 ξfirst，平移后要落在 ξmin+余量（站窗入口首点）。</para>
+        /// </summary>
+        void RecomputeStationShift()
+        {
+            _stationShiftBase = new double[3];
+            _stationShiftValid = false;
+            if (ChkStationWindow?.IsChecked != true)
+            {
+                _stationShiftNote = "站窗未启用：按出云位置规划";
+                if (TxtStationInfo != null) TxtStationInfo.Text = _stationShiftNote;
+                return;
+            }
+            if (_lastTraj.Count == 0)
+            {
+                _stationShiftNote = "站窗已勾选，但还没有轨迹——先生成轨迹";
+                if (TxtStationInfo != null) TxtStationInfo.Text = _stationShiftNote;
+                return;
+            }
+            if (!TryStationDir(out double ux, out double uy, out double uz))
+            {
+                _stationShiftNote = "站窗 û 方向无效（三个分量不能全为 0）";
+                if (TxtStationInfo != null) TxtStationInfo.Text = _stationShiftNote;
+                return;
+            }
+
+            double xiMin = ParseDouble(TxtStationXiMin?.Text, double.NaN);
+            double xiMax = ParseDouble(TxtStationXiMax?.Text, double.NaN);
+            double margin = Math.Max(0, ParseDouble(TxtStationMargin?.Text, 20));
+            if (!double.IsFinite(xiMin) || !double.IsFinite(xiMax) || xiMax - xiMin <= 0)
+            {
+                _stationShiftNote = "站窗 ξmin/ξmax 无效（需 ξmax > ξmin）";
+                if (TxtStationInfo != null) TxtStationInfo.Text = _stationShiftNote;
+                return;
+            }
+
+            // 基座是否明确：站窗是基座系概念，自动假设模式下核心库自己猜基座，叠加站窗位移没有意义。
+            bool baseExplicit = _handEyeExportPose != null || CmbBaseMode.SelectedIndex is 1 or 2;
+            if (!baseExplicit)
+            {
+                _stationShiftNote = "站窗需先确定基座：请启用手眼标定，或选「手动输入」/「点云已在基座系」";
+                if (TxtStationInfo != null) TxtStationInfo.Text = _stationShiftNote;
+                return;
+            }
+
+            // 首点当前基座系坐标 = M_export · p_cam。直接读 _handEyeExportPose（未叠加站窗），
+            // 不调 ExportPose()——后者叠加了站窗平移，用它算会自己引用自己。
+            double[] M = _handEyeExportPose
+                         ?? (CmbBaseMode.SelectedIndex == 2
+                             ? new double[] { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 }
+                             : BuildBasePose() ?? new double[] { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 });
+            if (_handEyeExportPose == null && CmbBaseMode.SelectedIndex == 1)
+            {
+                // 手动基座：导出矩阵 = 手动 basePose 的逆（纯 yaw + 平移，旋转取转置）
+                var b = BuildBasePose()!;
+                M = new double[]
+                {
+                    b[0], b[4], b[8], -(b[0] * b[3] + b[4] * b[7] + b[8] * b[11]),
+                    b[1], b[5], b[9], -(b[1] * b[3] + b[5] * b[7] + b[9] * b[11]),
+                    b[2], b[6], b[10], -(b[2] * b[3] + b[6] * b[7] + b[10] * b[11]),
+                    0, 0, 0, 1,
+                };
+            }
+            var p0 = _lastTraj[0];
+            double bx = M[0] * p0.x + M[1] * p0.y + M[2] * p0.z + M[3];
+            double by = M[4] * p0.x + M[5] * p0.y + M[6] * p0.z + M[7];
+            double bz = M[8] * p0.x + M[9] * p0.y + M[10] * p0.z + M[11];
+            double xiFirst = bx * ux + by * uy + bz * uz;
+
+            double delta = (xiMin + margin) - xiFirst;   // 站窗入口首点口径
+            _stationShiftBase = new double[] { delta * ux, delta * uy, delta * uz };
+            _stationShiftValid = true;
+
+            // 末端是否还在站窗内（日常提醒，不拦——真出窗由执行侧的随动门负责）
+            var pN = _lastTraj[^1];
+            double nx = M[0] * pN.x + M[1] * pN.y + M[2] * pN.z + M[3] + _stationShiftBase[0];
+            double ny = M[4] * pN.x + M[5] * pN.y + M[6] * pN.z + M[7] + _stationShiftBase[1];
+            double nz = M[8] * pN.x + M[9] * pN.y + M[10] * pN.z + M[11] + _stationShiftBase[2];
+            double xiLastShifted = nx * ux + ny * uy + nz * uz;
+            bool tailOut = xiLastShifted > xiMax - margin;
+
+            _stationShiftNote = $"站窗入口首点：ξfirst={xiFirst:F1}mm → 目标 {xiMin + margin:F1}mm，" +
+                                $"平移 Δ={delta:F1}mm（基座系 {_stationShiftBase[0]:F1},{_stationShiftBase[1]:F1},{_stationShiftBase[2]:F1}）"
+                                + (tailOut ? $" ⚠ 末点 ξ={xiLastShifted:F1} 超窗 {xiMax - margin:F1}，部分段不在站窗内" : " ✓ 全段在窗内");
+            if (TxtStationInfo != null) TxtStationInfo.Text = _stationShiftNote;
+            App.Log("STATION", null, _stationShiftNote);
+        }
+
+        /// <summary>把已算出的站窗平移叠加到"导出用"矩阵：exportPose 的平移列直接加 shift。</summary>
+        double[]? StationShiftedExport(double[]? ep)
+        {
+            if (!_stationShiftValid) return ep;
+            var e = ep == null
+                ? new double[] { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 }
+                : (double[])ep.Clone();
+            e[3] += _stationShiftBase[0]; e[7] += _stationShiftBase[1]; e[11] += _stationShiftBase[2];
+            return e;
+        }
+
+        /// <summary>把已算出的站窗平移叠加到"安全层用"矩阵：basePose 平移列 -= Rᵀ·shift。</summary>
+        double[]? StationShiftedBase(double[]? bp)
+        {
+            if (!_stationShiftValid) return bp;
+            var b = bp == null
+                ? new double[] { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 }
+                : (double[])bp.Clone();
+            double[] s = _stationShiftBase;
+            // B1 = E1⁻¹ = E0⁻¹·T(−s) = B0·T(−s) ⇒ basePose 平移列 -= R_b·s（R_b 行主序前 3×3）
+            // 行点乘：第 i 行 = b[i*4+0..2]
+            b[3]  -= (b[0] * s[0] + b[1] * s[1] + b[2]  * s[2]);
+            b[7]  -= (b[4] * s[0] + b[5] * s[1] + b[6]  * s[2]);
+            b[11] -= (b[8] * s[0] + b[9] * s[1] + b[10] * s[2]);
+            return b;
         }
 
         RobotSafetyModel SelectedSafetyModel => CmbSafetyModel?.SelectedIndex switch
@@ -2406,8 +2563,10 @@ namespace SprayTrajViewer
         /// </summary>
         double[]? ExportPose()
         {
-            if (_handEyeExportPose == null) return null;
-            return _handEyeExportPose;
+            var ep = _handEyeExportPose;
+            // 站窗启用时导出的是「执行位」：工件已在站窗入口，位姿/关节必须与之一致。
+            // RecomputeStationShift 内部直接读 _handEyeExportPose 而非本函数，避免自引用。
+            return StationShiftedExport(ep);
         }
 
         /// <summary>
@@ -3101,6 +3260,7 @@ namespace SprayTrajViewer
 
             double px = 0, py = 0, pz = 0;
             bool hasPrevX = false;
+            double[]? prevExportJoints = null;   // 关节 ±360 展开的上一点（跨整条规划路径，含被跳过的点）
             var rows = new List<string>(n);
             int nGunOn = 0;              // 实际开枪点数（供日志统计，写进 Meta 的是 nSpray）
             int emittedIndex = 0;
@@ -3210,15 +3370,31 @@ namespace SprayTrajViewer
                 ry = Norm180(ry * 180.0 / Math.PI);
                 rz = Norm180(rz * 180.0 / Math.PI);
 
+                // ── 关节输出（提前规划好的关节）──────────────────────────────
+                // 安全层已在「执行位置」（站窗平移后）逐点解出 theta。把它填进 Joints，
+                // 让下游直接用关节走（避免控制器沿 movex 连续逆解经过奇异点）。
+                // 相邻点做 ±360 展开：同一物理姿态的 J4/J6 可能落在 −180/+180 两侧，
+                // 不展开会在真机上表现为"走着走着大反转"，实际只是角度表示跳变。
+                string jointsField = "null";       // 写进 "Joints": 之后的值
                 string seedJson = "";
-                if (useSafe && (_evaluatedModel == RobotSafetyModel.CgxiG20 ||
-                                _evaluatedModel == RobotSafetyModel.CgxiG9 ||
-                                _evaluatedModel == RobotSafetyModel.CgxiG9Bent))
+                if (useSafe)
                 {
-                    var p = safeBase[i];
-                    if (!continuityBlocked && p.ikOk != 0 && p.marginDeg >= 0 && p.theta is { Length: 6 } joints &&
-                        joints.All(double.IsFinite))
-                        seedJson = ", \"IkSeedDeg\": [" + string.Join(", ", joints.Select(v => F6(v, ci))) + "]";
+                    var sp = safeBase[i];
+                    if (!continuityBlocked && sp.ikOk != 0 && sp.marginDeg >= 0 &&
+                        sp.theta is { Length: 6 } jt && jt.All(double.IsFinite))
+                    {
+                        var unwrapped = (double[])jt.Clone();
+                        if (prevExportJoints != null)
+                            for (int j = 0; j < 6; j++)
+                                unwrapped[j] += 360.0 * Math.Round((prevExportJoints[j] - unwrapped[j]) / 360.0);
+                        prevExportJoints = unwrapped;
+                        jointsField = "[" + string.Join(", ", unwrapped.Select(v => F6(v, ci))) + "]";
+                        // 兼容旧字段：G20/G9 的 IkSeedDeg 仍写原始 theta（未展开也能作种子）
+                        if (_evaluatedModel == RobotSafetyModel.CgxiG20 ||
+                            _evaluatedModel == RobotSafetyModel.CgxiG9 ||
+                            _evaluatedModel == RobotSafetyModel.CgxiG9Bent)
+                            seedJson = ", \"IkSeedDeg\": [" + string.Join(", ", jt.Select(v => F6(v, ci))) + "]";
+                    }
                 }
 
                 // 逐行收集再 join，不能用 "i == n-1" 决定逗号。
@@ -3230,7 +3406,8 @@ namespace SprayTrajViewer
                     ? ", \"TimeSec\": " + F6(_motionProfile[i].Time, ci) +
                       ", \"TcpSpeedMmSec\": " + F6(_motionProfile[i].Speed, ci)
                     : "";
-                rows.Add("    { \"Joints\": null, \"Cartesian\": ["
+                rows.Add("    { \"Joints\": " + jointsField
+                  + ", \"Cartesian\": ["
                   + F6(x, ci) + ", " + F6(y, ci) + ", " + F6(z, ci) + ", "
                   + F6(rx, ci) + ", " + F6(ry, ci) + ", " + F6(rz, ci) + ", 0], "
                   + "\"SpeedPercent\": 30, "
@@ -3285,6 +3462,17 @@ namespace SprayTrajViewer
         private double _facePreviewStandoff;
         private Vector3D? _facePreviewAim;
         private RobotSafetyPoint[] _safetyPts = Array.Empty<RobotSafetyPoint>();
+
+        // ── 站窗执行位规划 ────────────────────────────────────────────────
+        // 工件在出云位置不可喷，要等随皮带走到站窗入口才开始喷。算法层轨迹是「出云位置」的，
+        // 直接用它做安全层规划 = 规划错位置（真机上表现为姿态/关节在站窗处不可达、腕部奇异）。
+        // 这里记下"从出云位置搬到站窗入口首点"的平移量（基座系，沿 û），在安全层评估前
+        // 把它叠加到 exportPose/basePose 的平移列——点云与轨迹本身一个点都不动，
+        // 只换"工件相对基座在哪"，与手眼/可达位平移是同一套互逆矩阵机制。
+        private double[] _stationShiftBase = new double[3];   // 基座系平移 (dx,dy,dz)，未启用/无效时全 0
+        private bool _stationShiftValid;                      // 本次轨迹的站窗平移是否已算出
+        private string _stationShiftNote = "站窗未启用";
+
         private RobotSafetyModel _evaluatedModel = RobotSafetyModel.Vs087;
         private double _evaluatedGunRoll;
         private double _evaluatedCornerWindow;
@@ -3392,6 +3580,21 @@ namespace SprayTrajViewer
             CardSafety.Visibility = Visibility.Collapsed;
             TxtSafetyInline.Text = "转角过渡或点距已修改，请重新评估";
             RenderSafetyOverlay(_safetyPts);
+        }
+
+        /// <summary>站窗参数变更：站窗平移量作废，已评估的关节/姿态是旧位置的，必须重算。</summary>
+        void StationOption_Changed(object sender, RoutedEventArgs e)
+        {
+            if (!IsLoaded) return;
+            RecomputeStationShift();
+            if (_safetyPts.Length == 0) return;
+            // 站窗位置变了 → 旧的安全层输出（含 theta 关节）对应的是旧位置，不能再用
+            _safetyPts = Array.Empty<RobotSafetyPoint>();
+            CardSafety.Visibility = Visibility.Collapsed;
+            TxtSafetyInline.Text = "站窗参数已修改，请重新评估（关节将按新的执行位置重算）";
+            RenderSafetyOverlay(_safetyPts);
+            if (ChkAutoSafety.IsChecked == true && _lastTraj.Count > 0)
+                _ = RunSafetyCheckAsync(true);
         }
 
         void CmbSafetyModel_Changed(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
@@ -3625,7 +3828,14 @@ namespace SprayTrajViewer
             return positive ? new[] { ax0, ax1, ax2 } : new[] { -ax0, -ax1, -ax2 };
         }
 
+        /// <summary>安全层最终使用的 basePose：原始基座位姿叠加站窗执行位平移。</summary>
         double[]? BuildBasePose()
+        {
+            return StationShiftedBase(BuildBasePoseRaw());
+        }
+
+        /// <summary>原始 basePose（不含站窗平移）。站窗位移由 <see cref="BuildBasePose"/> 叠加。</summary>
+        double[]? BuildBasePoseRaw()
         {
             // 1) 手眼标定优先：标定值永远比"看着填的数"可信
             if (_handEyeBasePose != null) return _handEyeBasePose;
@@ -3675,6 +3885,10 @@ namespace SprayTrajViewer
         async Task RunSafetyCheckAsync(bool auto)
         {
             if (!BtnSafety.IsEnabled) return;
+
+            // 站窗规划：评估前先按站窗入口首点算出平移量。之后的 basePose/导出位姿都会叠加它，
+            // 使安全层在「执行位置」而非「出云位置」规划姿态与关节。
+            RecomputeStationShift();
 
             if (_lastTraj.Count == 0)
             {

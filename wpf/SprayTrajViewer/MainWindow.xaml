@@ -472,6 +472,48 @@
                                           Margin="0,14,0,0" VerticalContentAlignment="Center" IsChecked="True"
                                           ToolTip="按当前机型和基座，对已定的轨迹与枪轴做运动学复核。取消后只看轨迹几何、枪体净空与喷角。"/>
 
+                                <!-- 站窗规划：把出云位置的算法轨迹沿件道平移到站窗入口，再在「执行位置」做安全层规划与关节解算 -->
+                                <Border x:Name="PanelStation" Margin="0,12,0,0" Padding="10" Background="#FFF7ED"
+                                        BorderBrush="#FDBA74" BorderThickness="1" CornerRadius="4">
+                                    <StackPanel>
+                                        <CheckBox x:Name="ChkStationWindow" Content="按站窗平移轨迹后再规划（站窗入口首点）"
+                                                  VerticalContentAlignment="Center" FontWeight="SemiBold"
+                                                  Checked="StationOption_Changed" Unchecked="StationOption_Changed"
+                                                  ToolTip="勾选后：算法层轨迹与点云先沿件道方向平移 Δ=(ξmin+余量)−首点投影，把工件放到站窗入口，再做可达/碰撞/逆解规划；导出的位姿与关节即为执行位置。不勾选则维持原有「出云位置」口径。"/>
+                                        <Grid Margin="0,8,0,0">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Grid.Column="0" Text="ξmin" VerticalAlignment="Center" Margin="0,0,4,0" FontSize="11"/>
+                                            <TextBox x:Name="TxtStationXiMin" Grid.Column="1" Text="-300" Padding="3" FontSize="11"
+                                                     LostFocus="StationOption_Changed" ToolTip="站窗入口：基座系沿 û 的投影坐标 (mm)"/>
+                                            <TextBlock Grid.Column="2" Text="ξmax" VerticalAlignment="Center" Margin="6,0,4,0" FontSize="11"/>
+                                            <TextBox x:Name="TxtStationXiMax" Grid.Column="3" Text="900" Padding="3" FontSize="11"
+                                                     LostFocus="StationOption_Changed" ToolTip="站窗出口：基座系沿 û 的投影坐标 (mm)"/>
+                                            <TextBlock Grid.Column="4" Text="余量" VerticalAlignment="Center" Margin="6,0,4,0" FontSize="11"/>
+                                            <TextBox x:Name="TxtStationMargin" Grid.Column="5" Text="20" Padding="3" FontSize="11"
+                                                     LostFocus="StationOption_Changed" ToolTip="两端安全余量 (mm)，首点落在 ξmin+余量"/>
+                                        </Grid>
+                                        <DockPanel Margin="0,6,0,0">
+                                            <TextBlock Text="û 件道方向（基座系）" Width="150" VerticalAlignment="Center" FontSize="11"
+                                                       ToolTip="传送带/件道在基座系的方向，站窗投影与平移都沿该方向；默认 +X"/>
+                                            <TextBox x:Name="TxtStationDirX" Text="1" Width="46" Padding="3" FontSize="11" Margin="0,0,4,0"
+                                                     LostFocus="StationOption_Changed"/>
+                                            <TextBox x:Name="TxtStationDirY" Text="0" Width="46" Padding="3" FontSize="11" Margin="0,0,4,0"
+                                                     LostFocus="StationOption_Changed"/>
+                                            <TextBox x:Name="TxtStationDirZ" Text="0" Width="46" Padding="3" FontSize="11"
+                                                     LostFocus="StationOption_Changed"/>
+                                        </DockPanel>
+                                        <TextBlock x:Name="TxtStationInfo" Margin="0,6,0,0" FontSize="11" Foreground="#9A3412"
+                                                   TextWrapping="Wrap" Text="未启用：按出云位置规划。"/>
+                                    </StackPanel>
+                                </Border>
+
                                 <CheckBox x:Name="ChkAutoSafety" Content="生成轨迹后自动评估"
                                           Margin="0,10,0,0" VerticalContentAlignment="Center" IsChecked="True"/>
 
