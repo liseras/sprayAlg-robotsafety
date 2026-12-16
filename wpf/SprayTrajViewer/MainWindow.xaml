@@ -514,6 +514,14 @@
                                     </StackPanel>
                                 </Border>
 
+                                <!-- 首点分支锚定：用待涂区示教关节作所有首点的 IK 种子，消除换件 PTP 的 J1/J3/J5 大翻转 -->
+                                <DockPanel Margin="0,8,0,0" ToolTip="填随动界面示教的「待涂区」姿态关节（6 个，逗号分隔，度），如 80.785,-18.909,98.928,18.017,-93.479,-9.511。留空 = 不启用。启用后各工件首点均从该姿态起链，避免换件时腕部/肩部翻到相反分支。">
+                                    <TextBlock Text="首点参考关节（待涂区姿态）" Width="180" VerticalAlignment="Center" FontSize="11"/>
+                                    <TextBox x:Name="TxtFirstSeedJoints" Padding="3" FontSize="11"
+                                             LostFocus="FirstSeed_LostFocus"
+                                             ToolTip="6 个关节角（度，J1..J6），逗号分隔；留空关闭锚定"/>
+                                </DockPanel>
+
                                 <CheckBox x:Name="ChkAutoSafety" Content="生成轨迹后自动评估"
                                           Margin="0,10,0,0" VerticalContentAlignment="Center" IsChecked="True"/>
 

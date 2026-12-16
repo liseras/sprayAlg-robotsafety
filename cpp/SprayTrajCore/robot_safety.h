@@ -391,6 +391,12 @@ SPRAYTRAJ_API int robot_safety_plan_motion(
 
 SPRAYTRAJ_API void robot_safety_free(RobotSafetyResult* res);
 
+// 首点分支锚定：设置/清除"无 seed 点"的 IK 起始关节姿态（度，J1..J6）。
+// 传 6 个关节角 ⇒ 所有行首/件首从它作种子收敛到同一分支，消除换件 PTP 趋近首点时
+// 的 J4/J6 大翻转；传 NULL ⇒ 清除锚点、恢复原零关节冷启行为。
+// 独立于 RobotSafetyParams（sizeof 不变、ABI 不动）；每次 check 前调用一次即可。
+SPRAYTRAJ_API void robot_safety_set_first_seed(const double seed[6]);
+
 // 违规位 -> 规则名（"COLLISION" 等），未知返回 NULL
 SPRAYTRAJ_API const char* robot_safety_rule_name(unsigned int bit);
 

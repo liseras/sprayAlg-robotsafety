@@ -396,6 +396,15 @@ namespace SprayTrajViewer
                     TxtStationDirZ.Text = parts[2].Trim();
                 }
             }
+            // --first-seed "j1,j2,j3,j4,j5,j6"：首点分支锚定的参考关节（度）。
+            // 各件首点从它作 IK 种子收敛到同一分支，消除换件 PTP 趋近时的腕/肩大翻转。
+            // 取随动界面示教的「待涂区」姿态，如 "80.785,-18.909,98.928,18.017,-93.479,-9.511"；
+            // 传 off / 0 / 空 = 不启用（保持旧行为）。
+            if (o.TryGetValue("first-seed", out v))
+            {
+                _firstSeedJoints = ParseFirstSeedJoints(v);
+                if (TxtFirstSeedJoints != null) TxtFirstSeedJoints.Text = _firstSeedJoints == null ? "" : v.Trim();
+            }
             // --fast 0|1：姿态求解策略（等价于勾选/取消「单次逆解」，与 spray_safety -fast 一致）。
             // 不传 = 保持界面默认（勾选 = 单次逆解）。
             if (o.TryGetValue("fast", out v)) ChkFastPose.IsChecked = !(int.TryParse(v, out var fp) && fp == 0);
@@ -3473,6 +3482,11 @@ namespace SprayTrajViewer
         private bool _stationShiftValid;                      // 本次轨迹的站窗平移是否已算出
         private string _stationShiftNote = "站窗未启用";
 
+        // 首点分支锚定：参考关节姿态（度，J1..J6）。设置后，安全层所有"无 seed 的首点"
+        // 都以它作 IK 种子，收敛到同一分支，消除换件 PTP 趋近首点时的 J4/J6 大翻转。
+        // null = 不启用锚定（保持旧行为）。来自界面 TxtFirstSeedJoints / CLI --first-seed。
+        private double[]? _firstSeedJoints = null;
+
         private RobotSafetyModel _evaluatedModel = RobotSafetyModel.Vs087;
         private double _evaluatedGunRoll;
         private double _evaluatedCornerWindow;
@@ -3580,6 +3594,48 @@ namespace SprayTrajViewer
             CardSafety.Visibility = Visibility.Collapsed;
             TxtSafetyInline.Text = "转角过渡或点距已修改，请重新评估";
             RenderSafetyOverlay(_safetyPts);
+        }
+
+        /// <summary>解析首点参考关节文本（6 个逗号/空白分隔的度值）。空、off、0 或非法 → null（关闭锚定）。</summary>
+        static double[]? ParseFirstSeedJoints(string? text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return null;
+            var t = text.Trim();
+            if (t.Equals("off", StringComparison.OrdinalIgnoreCase) || t == "0") return null;
+            var parts = t.Split(new[] { ',', '，', ';', '；', ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length != 6) return null;
+            var vals = new double[6];
+            for (int i = 0; i < 6; i++)
+            {
+                if (!double.TryParse(parts[i].Trim(), System.Globalization.NumberStyles.Float,
+                                     System.Globalization.CultureInfo.InvariantCulture, out vals[i]))
+                    return null;
+                if (double.IsNaN(vals[i]) || double.IsInfinity(vals[i])) return null;
+            }
+            return vals;
+        }
+
+        static bool SameSeed(double[]? a, double[]? b)
+        {
+            if (a == null || b == null) return a == null && b == null;
+            for (int i = 0; i < 6; i++) if (Math.Abs(a[i] - b[i]) > 1e-6) return false;
+            return true;
+        }
+
+        /// <summary>首点参考关节修改：旧安全评估的关节按旧锚点解算，作废并重算。</summary>
+        void FirstSeed_LostFocus(object sender, RoutedEventArgs e)
+        {
+            if (!IsLoaded) return;
+            var parsed = ParseFirstSeedJoints(TxtFirstSeedJoints?.Text);
+            if (SameSeed(parsed, _firstSeedJoints)) return;
+            _firstSeedJoints = parsed;
+            if (_safetyPts.Length == 0) return;
+            _safetyPts = Array.Empty<RobotSafetyPoint>();
+            CardSafety.Visibility = Visibility.Collapsed;
+            TxtSafetyInline.Text = "首点参考关节已修改，请重新评估（关节将按新锚点重算）";
+            RenderSafetyOverlay(_safetyPts);
+            if (ChkAutoSafety.IsChecked == true && _lastTraj.Count > 0)
+                _ = RunSafetyCheckAsync(true);
         }
 
         /// <summary>站窗参数变更：站窗平移量作废，已评估的关节/姿态是旧位置的，必须重算。</summary>
@@ -3906,6 +3962,10 @@ namespace SprayTrajViewer
             // 手动点按钮时才拦下来问 —— 那时人是准备好看结论的。
             if (!auto && !CheckUpDirConsistency()) return;
 
+            // 首点分支锚定：把配置的参考关节注入原生安全层，使所有无 seed 的行首/件首
+            // 从同一姿态起链、收敛到同一分支。评估结束后清除，避免污染后续不启用锚定的评估。
+            Native.robot_safety_set_first_seed(_firstSeedJoints);
+
             var model = UseG9Bent ? RobotSafetyModel.CgxiG9Bent : SelectedSafetyModel;
             var p = Native.robot_safety_default_params();
             // 喷距必须与生成时一致 —— 倾斜是绕面点的球面旋转，喷距错了球心就错，
@@ -4070,6 +4130,7 @@ namespace SprayTrajViewer
             }
             finally
             {
+                try { Native.robot_safety_set_first_seed(null); } catch { }  // 清除首点锚定，避免污染后续评估
                 try { Native.robot_safety_free(ref st); } catch { }
                 CmbSafetyModel.IsEnabled = true;
                 TxtG20Roll.IsEnabled = SelectedSafetyModel == RobotSafetyModel.CgxiG20;

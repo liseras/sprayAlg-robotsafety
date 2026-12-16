@@ -390,6 +390,10 @@ namespace SprayTrajViewer
         public static extern int robot_safety_plan_motion(IntPtr points, int count,
             in RobotMotionLimits limits, [Out] RobotMotionPoint[] timed);
 
+        /// <summary>设置/清除首点分支锚定用的参考关节（度，J1..J6）。传 null 清除。</summary>
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void robot_safety_set_first_seed([In] double[]? seed);
+
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         public static extern void robot_safety_free(ref RobotSafetyResult res);
 

@@ -39,6 +39,30 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr double kDeg = kPi / 180.0;
 constexpr double kRad = 180.0 / kPi;
 
+// ---------------------------------------------------------------- 首点分支锚定（参考关节姿态）
+// 换件/换行时首点无 seed，IK 会取"第一个收敛的合法解"，不同工件首点因此可能落入
+// 相反的 J4/J6 分支，表现为真机从待涂区 PTP 趋近首点时关节大翻转（实测 export9
+// 首点 J4=+28、export10 首点 J4=-29）。这里保存一个参考关节姿态，作为所有"无 seed"
+// 点的 IK 种子，使各件首点收敛到同一分支。走 C ABI 的独立 setter 注入，不改
+// RobotSafetyParams 结构体（sizeof 必须保持 152，ABI 不能动）。
+struct FirstSeedAnchor {
+    std::atomic<int>  set{0};
+    double            q[6] = {0, 0, 0, 0, 0, 0};
+};
+static FirstSeedAnchor g_firstSeed;
+
+void setFirstSeed(const double seed[6]) {
+    if (!seed) { g_firstSeed.set.store(0); return; }
+    for (int i = 0; i < 6; ++i) g_firstSeed.q[i] = seed[i];
+    g_firstSeed.set.store(1);
+}
+// 供 runRange3 块首使用：返回是否有锚点，并写出 6 个关节
+bool getFirstSeed(double out[6]) {
+    if (!g_firstSeed.set.load()) return false;
+    for (int i = 0; i < 6; ++i) out[i] = g_firstSeed.q[i];
+    return true;
+}
+
 // ---------------------------------------------------------------- 计时/计数（RS_PROFILE=1 才输出）
 // 生产不看这个；调优时靠它判断"慢在 IK 还是慢在点云查询"，否则只能瞎猜。
 struct Prof {
@@ -2356,6 +2380,14 @@ const char* robot_safety_build_stamp(void) {
     return spraystamp_build_time();
 }
 
+// 首点分支锚定：设置/清除"无 seed 点"的 IK 起始关节姿态（度，J1..J6）。
+// 传入 6 个关节角 ⇒ 所有行首/件首以它作种子，收敛到同一分支；
+// 传 null ⇒ 清除锚点，恢复原来的零关节冷启行为。
+// 独立于 RobotSafetyParams，sizeof 不变、ABI 不动；每次 check 前调用一次即可。
+extern "C" void robot_safety_set_first_seed(const double seed[6]) {
+    setFirstSeed(seed);
+}
+
 RobotSafetyParams robot_safety_default_params(void) {
     RobotSafetyParams p;
     std::memset(&p, 0, sizeof(p));
@@ -3703,7 +3735,12 @@ static RobotSafetyResult robot_safety_check_impl(const SprayTrajPoint* pts, int 
 
     auto evalGeometryPose = [&](int i, const V3& outward, double tilt, double az) {
         PR pr;
-        evTool.eval(t.pos[i] - outward * p.standoff, outward, nullptr, nullptr,
+        // 首点分支锚定：规划枪轴(usePlannedAxis)模式下每点 IK 冷启、取第一个合法解，
+        // 不同工件首点会落入相反 J4/J6 分支（真机 PTP 趋近首点时大翻转）。设置锚点后，
+        // 每点都从同一参考关节起解，收敛到同一分支。未设置则用 nullptr 保持原行为。
+        double anchor[6];
+        const double* seedPtr = getFirstSeed(anchor) ? anchor : nullptr;
+        evTool.eval(t.pos[i] - outward * p.standoff, outward, nullptr, seedPtr,
                     tilt, az, false, pr);
         pr.idx = i;
         pr.pos = t.pos[i];
@@ -3729,6 +3766,9 @@ static RobotSafetyResult robot_safety_check_impl(const SprayTrajPoint* pts, int 
     auto runRange3 = [&](int a, int b, Acc3& acc) {
         double prevTheta[6] = {0, 0, 0, 0, 0, 0};
         bool hasSeed = false;
+        // 首点分支锚定：块首无 seed 时用参考关节姿态起链，使各行/各件首点收敛到同一分支，
+        // 消除换件 PTP 趋近首点时的 J4/J6 大翻转。未设置锚点时保持原行为（零关节冷启）。
+        if (getFirstSeed(prevTheta)) hasSeed = true;
         V3 prevX;
         bool hasRefX = false;
         for (int i = a; i <= b; ++i) {
@@ -5648,7 +5688,11 @@ static RobotSafetyResult robot_safety_check_impl(const SprayTrajPoint* pts, int 
         Evaluator evRobot(cloud, base, robotParams);
         double seed[6] = {};
         V3 refX;
-        bool hasSeed = false, hasFrame = false;
+        // 首点分支锚定：几何优先模式下，全轨迹关节由这里逐点链式解出，首点原本零关节冷启、
+        // 落入"第一个合法分支"，不同工件首点因此落在相反 J4/J6 支（真机 PTP 趋近首点大翻转）。
+        // 配置参考关节后，用它作首点种子，全链收敛到同一分支。未配置则保持零冷启旧行为。
+        bool hasSeed = getFirstSeed(seed);
+        bool hasFrame = false;
         for (PR& pr : path) {
             PR measuredPose;
             const V3 outward = -pr.gun;
