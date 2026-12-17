@@ -8,7 +8,7 @@
 //
 // 导出链三步（与 WriteDensoPlanJson 逐行一致，阈值 1e-3 / 1e-12 不改）：
 //   1. 工具 +Z = 枪轴 i,j,k（归一化）；
-//      首点 +X = cross(ref, Z)，ref 在 |Zz|<0.9 时取 +Z，否则取 +X；
+//      首点 +X = 待涂区示教工具 +X（seedX）投影到切平面（无 seedX 时取 canonical：cross(ref, Z)，ref 在 |Zz|<0.9 时取 +Z，否则取 +X）；
 //      后续点 +X = 上一点 +X 投影到新切平面，退化（|投影|<1e-3）回确定性参考；
 //      +Y = Z × X，再把 X = Y × Z 正交化。
 //   2. 可选枪体滚转 rollDeg（绕 Z 旋转 X/Y；上一点的 X 记录的是**滚转前**的值）。
@@ -51,6 +51,13 @@ SPRAYTRAJ_API int spray_exec_point_size(void);
 SPRAYTRAJ_API int spray_traj_export_chain(
     const SprayTrajPoint* pts, int n, double rollDeg, SprayExecPoint* out);
 
+// 同上，但首点工具 +X 由 seedX 锚定（**待涂区示教姿态的工具 +X**，世界/基座系，任意长度自动归一化）：
+//   首点 X = seedX 投影到 perp(首点枪轴) 平面；|投影|<1e-3 退回确定性参考；之后各点照旧沿路径投影传播。
+//   seedX = NULL（或零长/非有限）→ 与不带 seedX 的调用逐位一致。
+// 注意：这里只锚定**滚转**；工具 +Z 始终严格等于该点枪轴（喷涂方向不受待涂区影响）。
+SPRAYTRAJ_API int spray_traj_export_chain_ex(
+    const SprayTrajPoint* pts, int n, double rollDeg, const double* seedX, SprayExecPoint* out);
+
 // 安全层 + 导出链一次调用：算法直接输出关节姿态。
 //   与 robot_safety_check_up_model / _rounded 完全相同的入参；cornerWindowMm>0 走 rounded 入口。
 //   outExec : 接收 new[] 分配的 n 个 SprayExecPoint（n = 返回值 count），失败时为 NULL；
@@ -63,6 +70,17 @@ SPRAYTRAJ_API RobotSafetyResult spray_traj_check_exec(
     const RobotSafetyParams* params,
     const double upCloud[3],
     int modelId, double rollDeg, double cornerWindowMm, double outputSpacingMm,
+    SprayExecPoint** outExec);
+
+// 同上，额外接收待涂区工具 +X（seedX，基座系，NULL = 旧口径）；语义见 spray_traj_export_chain_ex。
+SPRAYTRAJ_API RobotSafetyResult spray_traj_check_exec_ex(
+    const SprayTrajPoint* pts, int n,
+    const double* cloudXyz, int cloudCount,
+    const double* basePose16,
+    const RobotSafetyParams* params,
+    const double upCloud[3],
+    int modelId, double rollDeg, double cornerWindowMm, double outputSpacingMm,
+    const double* seedX,
     SprayExecPoint** outExec);
 
 SPRAYTRAJ_API void spray_exec_free(SprayExecPoint* p);

@@ -144,16 +144,37 @@ void passthrough(const SprayTrajPoint& q, SprayExecPoint& e)
     e.speed = q.speed; e.spray = q.spray; e.kind = q.kind;
 }
 
+// 待涂区示教工具 +X（seedX，世界/基座系）：作为导出链**首点**的 +X 参考。
+// 首点 X = seedX 投影到新切平面（perp 于枪轴）；|投影|<1e-3 时 exportOne 自动退回确定性参考。
+// 之后各点照旧沿路径投影传播 —— 即相邻姿态最小旋转，滚转锚定在待涂区姿态上。
+// seedX 为 NULL/零长 → 旧口径（canonical 参考），逐位不变。
+ChainState initChain(const double* seedX)
+{
+    ChainState st;
+    if (seedX)
+    {
+        double x = seedX[0], y = seedX[1], z = seedX[2];
+        double l = std::sqrt(x * x + y * y + z * z);
+        if (std::isfinite(l) && l > 1e-9)
+        {
+            st.px = x / l; st.py = y / l; st.pz = z / l;
+            st.hasPrevX = true;
+        }
+    }
+    return st;
+}
+
 } // namespace
 
 extern "C" {
 
 int spray_exec_point_size(void) { return (int)sizeof(SprayExecPoint); }
 
-int spray_traj_export_chain(const SprayTrajPoint* pts, int n, double rollDeg, SprayExecPoint* out)
+int spray_traj_export_chain_ex(const SprayTrajPoint* pts, int n, double rollDeg,
+                               const double* seedX, SprayExecPoint* out)
 {
     if (!pts || !out || n <= 0) return -1;
-    ChainState st;
+    ChainState st = initChain(seedX);
     const double rollRad = rollDeg * kPi / 180.0;
     for (int i = 0; i < n; i++)
     {
@@ -165,13 +186,19 @@ int spray_traj_export_chain(const SprayTrajPoint* pts, int n, double rollDeg, Sp
     return 0;
 }
 
-RobotSafetyResult spray_traj_check_exec(
+int spray_traj_export_chain(const SprayTrajPoint* pts, int n, double rollDeg, SprayExecPoint* out)
+{
+    return spray_traj_export_chain_ex(pts, n, rollDeg, nullptr, out);
+}
+
+RobotSafetyResult spray_traj_check_exec_ex(
     const SprayTrajPoint* pts, int n,
     const double* cloudXyz, int cloudCount,
     const double* basePose16,
     const RobotSafetyParams* params,
     const double upCloud[3],
     int modelId, double rollDeg, double cornerWindowMm, double outputSpacingMm,
+    const double* seedX,
     SprayExecPoint** outExec)
 {
     if (outExec) *outExec = nullptr;
@@ -199,7 +226,7 @@ RobotSafetyResult spray_traj_check_exec(
         r.error = kErr;
         return r;
     }
-    ChainState st;
+    ChainState st = initChain(seedX);
     const double rollRad = rollDeg * kPi / 180.0;
     for (int i = 0; i < r.count; i++)
     {
@@ -212,6 +239,19 @@ RobotSafetyResult spray_traj_check_exec(
     }
     *outExec = exec;
     return r;
+}
+
+RobotSafetyResult spray_traj_check_exec(
+    const SprayTrajPoint* pts, int n,
+    const double* cloudXyz, int cloudCount,
+    const double* basePose16,
+    const RobotSafetyParams* params,
+    const double upCloud[3],
+    int modelId, double rollDeg, double cornerWindowMm, double outputSpacingMm,
+    SprayExecPoint** outExec)
+{
+    return spray_traj_check_exec_ex(pts, n, cloudXyz, cloudCount, basePose16, params, upCloud,
+                                    modelId, rollDeg, cornerWindowMm, outputSpacingMm, nullptr, outExec);
 }
 
 void spray_exec_free(SprayExecPoint* p) { delete[] p; }
