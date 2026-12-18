@@ -187,6 +187,10 @@ int main(int argc, char** argv){
         // -sdist <mm>：有效喷距上限。喷距 = standoff + 点沿枪轴的弧高；超过就喷不到
         //   （雾滴干涸、锥面扩散）。0 = 不判轴向（旧口径，只按横向喷幅）。
         if(!strcmp(argv[i],"-sdist")) p.maxSprayDist = atof(argv[i+1]);
+        // -cgain <0~0.85>：拐角最小间距 = 点距×(1-cgain×角度权重)，90°满额、20°以下不计。
+        // -cfall <mm>：拐角影响半径，间距按余弦窗从拐角最小值平滑恢复。两者任一为0=不改。
+        if(!strcmp(argv[i],"-cgain")) p.cornerStepGain = atof(argv[i+1]);
+        if(!strcmp(argv[i],"-cfall")) p.cornerFalloff  = atof(argv[i+1]);
         // -flip 1：把上游所有定向结果强制取反。用于压力测试"方向过滤"这道硬闸——
         // 人为制造一片朝向全错的输入，硬闸必须把能救的翻回来、救不回来的拒喷，
         // 绝不能出现"从背面伸枪"的轨迹。
@@ -225,6 +229,9 @@ int main(int argc, char** argv){
     printf("换面: 不关枪长度<=%.1fmm(%s) 枪轴转角<=%.0f°(%s)\n",
         p.crossFaceGunOnLen, p.crossFaceGunOnLen > 0.0 ? "启用" : "关闭=一律关枪",
         p.crossFaceMaxTurnDeg, p.crossFaceMaxTurnDeg > 0.0 ? "判" : "不判");
+    printf("拐角加密: gain=%.2f falloff=%.1fmm(%s)\n",
+        p.cornerStepGain, p.cornerFalloff,
+        (p.cornerStepGain > 0.0 && p.cornerFalloff > 0.0) ? "启用" : "关闭=不改点距");
     // ABI 自检：C# 侧 Native.cs 必须逐字段一致，改结构体后对一下这三个数
     printf("[abi] sizeof Params=%zu Plane=%zu Point=%zu Result=%zu\n",
         sizeof(SprayTrajParams), sizeof(SprayTrajPlane), sizeof(SprayTrajPoint), sizeof(SprayTrajResult));

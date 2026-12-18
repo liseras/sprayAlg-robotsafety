@@ -49,6 +49,12 @@ namespace SprayTrajViewer
         // 有效喷距上限 mm —— 喷距 = standoff + 点沿枪轴的弧高，超过就喷不到
         // （雾滴干涸、锥面扩散）。<=0 = 不判轴向（旧口径，只按横向喷幅判覆盖）。
         public double maxSprayDist;
+        // 拐角自适应点距：直角转弯高速抖动时，在拐角附近加密点（不改 speed、不改几何）。
+        // cornerStepGain：拐角最小间距 = 点距×(1-gain×角度权重)，90°满额、20°以下不计，0~0.85。
+        // cornerFalloff：拐角影响半径 mm，间距按余弦窗平滑恢复；越小过渡越急。
+        // 两者任一 <=0 = 不改点距（旧行为）。建议 0.7 / 8（点距 4mm 时）。
+        public double cornerStepGain;
+        public double cornerFalloff;
     }
 
     [StructLayout(LayoutKind.Sequential)]

@@ -176,6 +176,21 @@
                                                ToolTip="喷距上限：喷距 = 离面距离 + 点沿枪轴的弧高，超过它就喷不到（雾滴干涸、锥面扩散）。&#x0a;判覆盖时横向用喷幅半径、轴向用这个上限，**两个方向分开判**。&#x0a;0 = 不判轴向（旧口径：只按横向判，凸起 150mm 的凸台也会被判成喷得到）。"/>
                                     <TextBox x:Name="TxtMaxSprayDist" Text="150" Padding="4"/>
                                 </DockPanel>
+                                <Border BorderBrush="#CBD5E1" BorderThickness="0,1,0,0" Margin="0,8,0,4" Padding="0,6,0,0">
+                                    <StackPanel>
+                                        <TextBlock Text="拐角加密（直角转弯抖动）" FontWeight="SemiBold" Foreground="#2563EB" Margin="0,0,0,4"/>
+                                        <DockPanel Margin="0,2">
+                                            <TextBlock Text="加密强度 gain" Width="150" VerticalAlignment="Center"
+                                                       ToolTip="拐角处最小点距 = 轨迹点距 ×(1 − gain×角度权重)。&#x0a;角度权重：90°及以上满额、20°以下不计、中间线性。&#x0a;例 gain=0.7：90°直角处点距缩到 0.3 倍（4mm→1.2mm）。&#x0a;0~0.85，0 = 关闭（不改点距）。"/>
+                                            <TextBox x:Name="TxtCornerGain" Text="0" Padding="4"/>
+                                        </DockPanel>
+                                        <DockPanel Margin="0,2">
+                                            <TextBlock Text="影响半径 (mm)" Width="150" VerticalAlignment="Center"
+                                                       ToolTip="从拐角沿轨迹前后各延伸这么长的弧长，点距按余弦窗从拐角最小值平滑恢复到全局点距（越近越密、越远越疏）。&#x0a;决定变化率：越小过渡越急、越大越缓。建议 1.5~3×点距（点距4mm 取 6~12）。&#x0a;0 = 关闭。两个参数任一为 0 都不改点距。"/>
+                                            <TextBox x:Name="TxtCornerFalloff" Text="0" Padding="4"/>
+                                        </DockPanel>
+                                    </StackPanel>
+                                </Border>
                                 <DockPanel Margin="0,4">
                                     <TextBlock Text="曲面升级阈值 (mm)" Width="150" VerticalAlignment="Center"/>
                                     <TextBox x:Name="TxtCurvature" Text="5" Padding="4"/>

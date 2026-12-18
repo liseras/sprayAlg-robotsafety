@@ -1807,6 +1807,10 @@ namespace SprayTrajViewer
                 // 有效喷距上限：喷距超过它就喷不到（雾滴干涸/锥面扩散）。
                 // 0 = 不判轴向（旧口径，只按横向喷幅判覆盖）。
                 maxSprayDist   = ParseDouble(TxtMaxSprayDist.Text, 0),
+                // 拐角自适应点距：直角转弯高速抖动时，在拐角附近加密点（speed/几何不变）。
+                // 两者任一 <=0 = 不改点距（旧行为）。建议 0.7 / 8（点距 4mm 时）。
+                cornerStepGain = ParseDouble(TxtCornerGain.Text, 0),
+                cornerFalloff  = ParseDouble(TxtCornerFalloff.Text, 0),
             };
 
             // ---------- 步骤 2：填"空移让开方向" ----------

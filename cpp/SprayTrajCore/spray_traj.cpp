@@ -2047,6 +2047,37 @@ static double ray_free_dist(const std::vector<Vec3>& P, const KdTree& tree,
     return -1.0;
 }
 
+// 定向/枪位射线的取样点：只取贴近当前拟合平面的实测面点。
+// 面吸收阈值会把侧壁/另一侧点扩进 inl（可偏离平面几十 mm），这些点沿面法向打射线
+// 几毫米就撞到邻近材料，会被误判成"贴材料侧"而把主面翻到背面
+// （cloud-export13 flat=80：主面 angZ 12.8°→167.2°，两面全拒）。
+// 优先级：fitSupport（实测拟合支撑点）> core（合并前本面点）> inl（旧口径兜底）。
+// 对 core/inl 再按到当前平面的距离过滤（薄壳补出的背面偏移一个壁厚，仍能取到点）。
+static std::vector<int> face_probe_points(const std::vector<Vec3>& P, const PlaneSeg& s)
+{
+    const double band = std::max(12.0, 2.0 * (s.layerThick > 0.0 ? s.layerThick : 0.0));
+    auto nearPlane = [&](const std::vector<int>& src, std::vector<int>& dst){
+        dst.clear();
+        dst.reserve(src.size());
+        for(int k : src){
+            if(k < 0 || (size_t)k >= P.size()) continue;
+            if(std::fabs(dot(P[(size_t)k], s.pl.n) + s.pl.d) <= band) dst.push_back(k);
+        }
+    };
+    std::vector<int> out;
+    if(!s.fitSupport.empty()){
+        nearPlane(s.fitSupport, out);
+        if(!out.empty()) return out;
+    }
+    if(!s.core.empty()){
+        nearPlane(s.core, out);
+        if(!out.empty()) return out;
+    }
+    nearPlane(s.inl, out);
+    if(!out.empty()) return out;
+    return s.inl;
+}
+
 // 面级朝向：射线自由空间判材料侧，结果用于面级角度窗口。
 // src 说明置信度：1=射线判定，2=两侧都自由（单层壳，几何二义，按原定向兜底），
 // 3=用户强制翻转。
@@ -2061,15 +2092,17 @@ static FaceOrient classify_face_orientation(const std::vector<Vec3>& P, const Kd
     const double hitR = 1.5, collR = 5.0;
 
     // 按面点下标取样（上限 6 点），用中位数降低单点噪声的影响。
+    // 只从贴合当前平面的点取样，吸收进来的深偏面点不代表这张面的朝向。
     std::vector<double> dp, dm;
-    const size_t N = seg.inl.size();
+    const std::vector<int> probe = face_probe_points(P, seg);
+    const size_t N = probe.size();
     if(N){
         int want = (int)std::min<size_t>(6, N);
         dp.reserve(want); dm.reserve(want);
         for(int i=0;i<want;++i){
             size_t k = (size_t)((double)i/(double)want*(double)N);
             if(k >= N) k = N-1;
-            Vec3 p = P[seg.inl[k]];
+            Vec3 p = P[probe[k]];
             dp.push_back(ray_free_dist(P, tree, p + n*0.4,  n,          maxFree, hitR, collR));
             dm.push_back(ray_free_dist(P, tree, p - n*0.4, n*(-1.0),   maxFree, hitR, collR));
         }
@@ -2272,7 +2305,12 @@ static void measure_gun_free(const std::vector<Vec3>& P, const KdTree& tree,
     // inl 里混着侧壁点；沿**主面法向**从侧壁点打射线 1.1mm 就撞到侧壁本体，
     // 中位数被拉穿，整张主面判"枪伸不进去"而拒喷（p001 主面 8433 点、p009 15631 点）。
     // 枪位验收要回答的是"从这张面自己的表面上打出去空不空"，侧壁不回答这个问题。
-    const std::vector<int>& candidates = s.core.empty() ? s.inl : s.core;
+    // 曲面块沿平均平面法向量自由距离本就无意义（用逐点法向、且点分布在整个曲面上），
+    // 保持旧口径：只避开合并进来的侧壁点，不按平均平面距离过滤。
+    const bool keepAllSpread = (localNor != nullptr) || s.curved;
+    std::vector<int> probe = keepAllSpread ? (s.core.empty() ? s.inl : s.core)
+                                           : face_probe_points(P, s);
+    const std::vector<int>& candidates = probe;
     // 合并面已有独立于轮廓的验收点集，继续使用原有采样。
     const auto spatialSamples = s.fixed && s.core.empty() && !localNor && candidates.size() > 6
                               ? sample_fitted_face(P, candidates, s.pl) : std::vector<int>{};
@@ -6574,6 +6612,10 @@ SPRAYTRAJ_API SprayTrajParams spray_traj_default_params(void){
     // 有效喷距：0 = 不判（只按横向喷幅半径判覆盖，旧口径）。
     // 填了之后"远了喷不到"才真正生效：喷距 = standoff + 点相对行点沿枪轴的弧高。
     p.maxSprayDist = 0.0;
+    // 拐角自适应点距：0 = 关闭（默认不改，保持旧行为）。
+    // 需要时典型取值：cornerStepGain=0.7、cornerFalloff=8（点距 4mm）。
+    p.cornerStepGain = 0.0;
+    p.cornerFalloff  = 0.0;
     return p;
 }
 
@@ -13236,6 +13278,80 @@ static void spray_traj_core(
         fprintf(stderr, "[等距] 目标 %.2fmm · 换面圆滑 %d 处 · 保留折点 %d 处 · %zu → %zu 点\n",
                 pstep, blends, retainedCorners, allPts.size(), sampled.size());
         allPts.swap(sampled);
+    }
+
+    // ================= 拐角自适应点距（2026-12-18 用户现场需求） =================
+    // 现场问题：出轨迹是直角转弯，速度块（快）时机器人剧烈抖动；走轨迹又不能单独给拐角设速度。
+    // 对策：拐角附近把点距按转角比例缩小，越接近拐角越密、离开后平滑恢复——点更密让机器人的
+    // 前瞻/插补看到更多中间点，从而平顺过弯。全局 speed 保持不变（需求明确不能单独设拐角速度）。
+    // 只加密、不改几何：新点用线性位置 + 球面姿态插值，严格落在原线段上，喷幅覆盖不受影响。
+    // 两个参数任一 <=0 → 整段跳过，输出与引入前逐位一致（配置 0 = 不改）。
+    //   gain：拐角最小间距 = pointSpacing × (1 - gain × 角度权重)，权重 20°→0、90°及以上→1。
+    //   falloff：沿轨迹前后各延伸这么长的弧长做余弦过渡，决定"变化率"（越小过渡越急）。
+    if(params->cornerStepGain > 0.0 && params->cornerFalloff > 0.0 && allPts.size() > 2){
+        const double gain = std::min(0.85, std::max(0.0, params->cornerStepGain));
+        const double R    = std::max(1e-3, params->cornerFalloff);
+        const size_t  N    = allPts.size();
+        const double  D2R  = 3.141592653589793 / 180.0;
+        const double  MIN_TURN_DEG = 20.0, FULL_TURN_DEG = 90.0;
+        auto P = [&](size_t k)->Vec3{ return Vec3{allPts[k].x, allPts[k].y, allPts[k].z}; };
+        auto A = [&](size_t k)->Vec3{ return norm(Vec3{allPts[k].i, allPts[k].j, allPts[k].k}); };
+
+        // 累积弧长（拐角影响半径按沿轨迹距离算，不是按点数，点密处也不会扩过头）。
+        std::vector<double> s(N, 0.0);
+        for(size_t i=1;i<N;++i) s[i]=s[i-1]+len(P(i)-P(i-1));
+
+        // f[i]：该点目标间距系数（1=不改，越小越密）。只认喷涂段内部的转角——
+        // 空移段的折点是避障路径，不能动，否则改变净空/穿面结论。
+        std::vector<double> f(N, 1.0);
+        int nCorner = 0;
+        for(size_t i=1;i+1<N;++i){
+            if(!allPts[i-1].spray || !allPts[i].spray || !allPts[i+1].spray) continue;
+            const Vec3 u = norm(P(i)-P(i-1)), v = norm(P(i+1)-P(i));
+            const double turnDeg = std::acos(std::clamp(dot(u,v), -1.0, 1.0))/D2R;
+            if(turnDeg < MIN_TURN_DEG) continue;
+            const double wAngle = std::clamp((turnDeg-MIN_TURN_DEG)/(FULL_TURN_DEG-MIN_TURN_DEG), 0.0, 1.0);
+            if(wAngle <= 0.0) continue;
+            ++nCorner;
+            size_t lo=i, hi=i;
+            while(lo>0 && s[i]-s[lo-1] <= R) --lo;
+            while(hi+1<N && s[hi+1]-s[i] <= R) ++hi;
+            for(size_t k=lo;k<=hi;++k){
+                const double d = std::fabs(s[k]-s[i]);
+                const double wPos = 0.5*(1.0+std::cos(3.141592653589793*d/R));
+                const double fk = 1.0 - gain*wAngle*wPos;   // 越近拐角越小
+                if(fk < f[k]) f[k] = fk;                     // 多拐角叠加取最密
+            }
+        }
+
+        if(nCorner > 0){
+            std::vector<PlannedPoint> dense;
+            dense.reserve(N);
+            for(size_t i=0;i+1<N;++i){
+                const auto& a=allPts[i]; const auto& b=allPts[i+1];
+                dense.push_back(a);
+                const double L = s[i+1]-s[i];
+                const double fseg = std::min(f[i], f[i+1]);
+                if(!(a.spray && b.spray) || fseg >= 0.999999 || L < 1e-6) continue;
+                const double target = pstep * fseg;
+                int m = (int)std::ceil(L/target - 1e-9);
+                if(m<1) m=1;
+                if(m>256) m=256;
+                const Vec3 ga=A(i), gb=A(i+1);
+                const int kd = std::max(a.kind, b.kind);
+                for(int t=1;t<m;++t){
+                    const double q=(double)t/(double)m;
+                    const Vec3 pos = P(i) + (P(i+1)-P(i))*q;
+                    const Vec3 ax  = slerpU(ga, gb, q);
+                    dense.push_back({pos.x,pos.y,pos.z, ax.x,ax.y,ax.z,
+                                     a.speed, 1, kd, sharedFace(a,b)});
+                }
+            }
+            dense.push_back(allPts[N-1]);
+            fprintf(stderr, "[拐角加密] 转角点 %d · gain=%.2f 半径=%.1fmm · %zu → %zu 点（+%zu）\n",
+                    nCorner, gain, R, N, dense.size(), dense.size()-N);
+            allPts.swap(dense);
+        }
     }
 
     if(tiltK > 0.0 && allPts.size() > 1){
