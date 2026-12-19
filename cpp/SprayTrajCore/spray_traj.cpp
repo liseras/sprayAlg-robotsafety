@@ -2023,7 +2023,8 @@ static double cloud_noise_sigma(const std::vector<Vec3>& P, const CloudNormals& 
 // 会把远处的真命中挡住。所以按球收集候选，再按"沿射线投影 + 横向偏移"筛。
 static double ray_free_dist(const std::vector<Vec3>& P, const KdTree& tree,
                             Vec3 o, Vec3 dir, double maxDist,
-                            double hitR, double collR){
+                            double hitR, double collR,
+                            const std::vector<char>* ignoreMask = nullptr){
     const double minT = std::max(0.8, hitR*0.6);   // 跳过起点处的同面点
     int cand[96];
     double t = minT;
@@ -2032,7 +2033,13 @@ static double ray_free_dist(const std::vector<Vec3>& P, const KdTree& tree,
         int n = tree.radiusCollect(q, collR, cand, 96);
         double best = 1e30;
         for(int i=0;i<n;++i){
-            Vec3 v = P[cand[i]] - o;
+            const int ci = cand[i];
+            // 枪位验收只回答"这一面往法向打出去，多远有别的材料"。本面块自身的点
+            // （含拟合散差造成的离群点）不算障碍——否则从偏离平面的采样点沿法向打，
+            // 会撞到本面别处点，误报几毫米的"贴材料"，把本该喷的面整片拒喷
+            // （cloud-export13 面3：原法向 87.3° 本就该喷，却因自撞报 +n=1.3mm 被弃）。
+            if(ignoreMask && ci >= 0 && (size_t)ci < ignoreMask->size() && (*ignoreMask)[ci]) continue;
+            Vec3 v = P[ci] - o;
             double tp = dot(v, dir);
             if(tp < minT || tp > maxDist) continue;
             double perp2 = dot(v,v) - tp*tp;
@@ -2224,15 +2231,16 @@ static void orient_piece_after_split(const std::vector<Vec3>& P, const KdTree& t
 //   那片料——枪伸不进去，走过去就是贴件/撞机。反过来，166° 也不一定真朝下。
 // 所以这里**不看 angZ、不看 sideSrc、不看 isInner**，只信点云回答一个问题：
 //   "从这一面的点，沿法向抬到 standoff，这一路是不是空的？"
-// 三种结论：
+// 两种结论：
 //   OK     —— +n 侧站得住枪，按当前 n 布行；
-//   FLIP   —— +n 侧站不住、-n 侧站得住，说明符号反了，翻过来（这才是真正的方向过滤）；
-//   REJECT —— 两侧都站不住枪 → 拒喷。宁可漏喷，绝不撞机。
+//   REJECT —— +n 侧站不住枪 → 拒喷。宁可漏喷，绝不撞机。
+// ★不再翻转法向（2026-12-19）：原 FLIP 分支在 +n 站不住/-n 站得住时把 pl.n 取反，
+//   等于把背面改成正面、正面改成背面，篡改了面语义（且会被面的自身粗糙度误触发，
+//   见 measure_gun_free 的 face_probe_points 注释）。方向正确与否由上游定向负责，
+//   枪位验收只做"这一侧能不能站枪"的判定，站不住就拒喷，绝不改法向。
 // 阈值取 0.85·standoff 而不是 standoff：拟合残差、采样点偏离平面、去噪删掉棱边点
 // 都会让实测自由距离比真值小几毫米，留 15% 余量避免误杀正常面。
-// 已经超出可喷窗口（angZ > 130°）的面**不给翻转洗白的机会**，直接 REJECT：
-// 它本来就不该喷，翻一下变成 0° 再喷，正是"朝下被喷"的事故来源。
-enum GunSideVerdict { GUN_SIDE_OK = 0, GUN_SIDE_FLIP = 1, GUN_SIDE_REJECT = 2 };
+enum GunSideVerdict { GUN_SIDE_OK = 0, GUN_SIDE_REJECT = 1 };
 
 // ---------- 步骤 1：面内均匀取样，实测 ±n 两侧自由距离 ----------
 // 重新实测而不复用 fo.freePlus/freeMinus：那组值是按 classify 当时的 n 算的，
@@ -2319,6 +2327,22 @@ static void measure_gun_free(const std::vector<Vec3>& P, const KdTree& tree,
     freePlus = freeMinus = -1.0;
     if(samp.empty()) return;
 
+    // 枪位射线的忽略集：本面块自身的贴面点。射线只该回答"往法向打出去多远有
+    // 别的材料"，本面自身的点（含拟合散差造成的离群点）不算障碍——否则从偏离
+    // 平面的采样点沿法向打，1.3mm 就撞到本面别处点，误报"贴材料"而把本该喷的
+    // 面整片拒喷（cloud-export13 面3：原法向 87.3° 本就该喷）。
+    // 用 face_probe_points 的结果（贴合当前平面的点），它是 fitSupport/core 优先、
+    // 不含被 merge 进来的侧壁，避免把真正挡枪的侧壁也忽略掉造成穿模（p001/p009）。
+    // 曲面块沿逐点法向、点铺满整个曲面，忽略自身会漏掉真材料，保持旧口径不加掩码。
+    std::vector<char> ignoreMask;
+    const std::vector<char>* pIgnore = nullptr;
+    if(!keepAllSpread && !candidates.empty()){
+        ignoreMask.assign(P.size(), 0);
+        for(int k : candidates)
+            if(k >= 0 && (size_t)k < P.size()) ignoreMask[(size_t)k] = 1;
+        pIgnore = &ignoreMask;
+    }
+
     const int want = (int)std::min<size_t>(6, samp.size());
     std::vector<double> dp, dm;
     dp.reserve((size_t)want); dm.reserve((size_t)want);
@@ -2337,8 +2361,8 @@ static void measure_gun_free(const std::vector<Vec3>& P, const KdTree& tree,
                 if(dot(d, n) < 0.0) d = d*(-1.0);
             }
         }
-        dp.push_back(ray_free_dist(P, tree, p + d*0.4,  d,         maxFree, hitR, collR));
-        dm.push_back(ray_free_dist(P, tree, p - d*0.4,  d*(-1.0),  maxFree, hitR, collR));
+        dp.push_back(ray_free_dist(P, tree, p + d*0.4,  d,         maxFree, hitR, collR, pIgnore));
+        dm.push_back(ray_free_dist(P, tree, p - d*0.4,  d*(-1.0),  maxFree, hitR, collR, pIgnore));
         if(std::getenv("SPRAYTRAJ_FACE_DBG"))
             fprintf(stderr, "[gun-sample] idx=%d p=(%.2f,%.2f,%.2f) h=%.2f +n=%.2f -n=%.2f\n",
                     samp[k], p.x, p.y, p.z, dot(p, n) + s.pl.d, dp.back(), dm.back());
@@ -2357,69 +2381,31 @@ static void measure_gun_free(const std::vector<Vec3>& P, const KdTree& tree,
     freeMinus = med(dm);
 }
 
-// ---------- 步骤 2：判定，需要时把符号翻过来 ----------
-// allowFlip=false 用于曲面块：曲面行用的是逐点法向 surf.N，翻面级平均法向没有意义，
-// 只能"站得住就喷、站不住就拒"，不能靠翻符号洗白。
+// ---------- 步骤 2：判定（只判不改，绝不翻转法向） ----------
+// 方向正确与否由上游定向（classify_face_orientation 等）负责；这里只回答
+// "+n 这一侧能不能站枪"。站不住就 REJECT，不再翻到 -n 侧洗白。
 static GunSideVerdict verify_gun_side(const std::vector<Vec3>& P, const KdTree& tree,
                                       PlaneSeg& s, const Vec3& partC, double standoff,
-                                      const char* tag, bool allowFlip,
+                                      const char* tag,
                                       const std::vector<Vec3>* localNor = nullptr)
 {
     double fp = -1.0, fm = -1.0;
     measure_gun_free(P, tree, s, standoff, fp, fm, localNor);
     // -1 = 量程内无命中 = 完全自由，按大值参与比较
-    const double effPlus  = (fp < 0.0) ? 1e9 : fp;
-    const double effMinus = (fm < 0.0) ? 1e9 : fm;
+    const double effPlus = (fp < 0.0) ? 1e9 : fp;
     const double need = standoff*0.85;
 
     s.fo.freePlus  = fp;      // 顺手修正上报口径（与当前 pl.n 一致）
     s.fo.freeMinus = fm;
+    (void)partC;              // 不再需要质心算 isInner（那是翻转时才重算的）
 
-    const double D2R = 3.141592653589793/180.0;
-    auto reAngle = [&](){
-        s.fo.n    = s.pl.n;
-        s.fo.angZ = std::acos(std::max(-1.0, std::min(1.0, s.pl.n.z)))/D2R;
-        s.fo.tilt = 90.0 - s.fo.angZ;
-        s.fo.side = (s.fo.angZ < 87.0) ? 1 : (s.fo.angZ > 93.0 ? -1 : 0);
-        s.fo.isInner = (dot(s.pl.n, partC - s.pl.c) > 0.0) ? 1 : 0;
-    };
-    auto flip = [&](){
-        s.pl.n = s.pl.n*(-1.0);
-        s.pl.d = -dot(s.pl.n, s.pl.c);
-        reAngle();
-        std::swap(s.fo.freePlus, s.fo.freeMinus);
-    };
-
-    // ---------- 情形 A：+n 侧站得住枪 ----------
+    // ---------- +n 侧站得住枪：按当前法向布行 ----------
     if(effPlus >= need) return GUN_SIDE_OK;
 
-    // ---------- 情形 B：+n 站不住 → 先确认它是不是"本就不该喷" ----------
-    // angZ 已超窗口（朝下）→ 不给翻转洗白，直接拒。
-    if(s.fo.angZ > SPRAYTRAJ_NORMAL_WIN_DEG){
-        if(std::getenv("SPRAYTRAJ_FACE_DBG"))
-            fprintf(stderr, "[gun-gate] %s angZ=%.1f° 超窗口且 +n 侧仅 %.1fmm，拒喷（不翻转洗白）\n",
-                    tag, s.fo.angZ, fp);
-        return GUN_SIDE_REJECT;
-    }
-
-    // ---------- 情形 C：-n 侧站得住 → 符号反了，翻过来 ----------
-    if(allowFlip && effMinus >= need){
-        flip();
-        if(s.fo.angZ > SPRAYTRAJ_NORMAL_WIN_DEG){   // 翻完更朝下 → 也不许
-            flip();                                  // 还原，按拒喷处理
-            return GUN_SIDE_REJECT;
-        }
-        s.fo.src = 7;                                // 7 = 枪位验收翻转（几何自证，非标签）
-        if(std::getenv("SPRAYTRAJ_FACE_DBG"))
-            fprintf(stderr, "[gun-gate] %s 翻转: +n 侧仅 %.1fmm、-n 侧 %.1fmm → angZ 现 %.1f°\n",
-                    tag, fp, fm, s.fo.angZ);
-        return GUN_SIDE_FLIP;
-    }
-
-    // ---------- 情形 D：两侧都伸不进枪 ----------
+    // ---------- +n 侧站不住：拒喷，不改法向 ----------
     if(std::getenv("SPRAYTRAJ_FACE_DBG"))
-        fprintf(stderr, "[gun-gate] %s 拒喷: 两侧自由 +n=%.1fmm / -n=%.1fmm 均 < %.0fmm（枪伸不进去）\n",
-                tag, fp, fm, need);
+        fprintf(stderr, "[gun-gate] %s 拒喷: +n 侧仅 %.1fmm < %.0fmm（-n 侧 %.1fmm，不翻转）\n",
+                tag, fp, need, fm);
     return GUN_SIDE_REJECT;
 }
 
@@ -6455,7 +6441,7 @@ static bool detect_curved_patch(const std::vector<Vec3>& P, const CloudNormals& 
     // ---- 圆柱面：只保留"可喷半球"，并按径向朝外定向 ----
     // 整圈圆管（360°）没有单一可喷侧：下半圈的法向朝下，枪只能从台面下面伸进去。
     // 以前整块按 +Z 半球定向，下半圈的点被翻成朝内，射线一进去就在对面壁 47.9mm 处停下，
-    // 整块被判"枪伸不进"（实测 +n=47.9 / -n=-1.0，allowFlip=false 直接拒）。
+    // 整块被判"枪伸不进"（实测 +n=47.9 / -n=-1.0，枪位验收直接拒）。
     // 这里按轴线做径向朝外定向，再按可喷角度窗口（默认 130°）裁掉朝下的半球。
     if(isCyl){
         Vec3 cc{0,0,0};
@@ -8807,8 +8793,7 @@ static void spray_traj_core(
     std::vector<FaceSpan> faceSpan;
     int totalRows = 0;
     int nDownSkip = 0;      // 朝下超出角度窗口、不喷的面数
-    int nGunReject = 0;     // 枪位验收未通过（两侧都伸不进枪）、不布行的面数
-    int nGunFlip = 0;       // 枪位验收翻符号纠正的面数
+    int nGunReject = 0;     // 枪位验收未通过（+n 侧站不住枪）、不布行的面数
     int nPlanarSkip = 0;    // 平面性不足（误合并/强曲面），不按平面布行的面数
     ProfStage psTraj("4.轨迹生成", &tTraj);
 
@@ -9632,6 +9617,15 @@ static void spray_traj_core(
         Plane& pl = seg.pl;
         const auto& inl = seg.inl;
         if(inl.size() < 20) continue;
+        // 非盒体件：薄壳双面（src==5）按板厚镜像补出的合成背面不是扫描到的真实面。
+        // 单层板件若正面、镜像背面都布行，会得到两条法向 180° 对向的轨迹（背面从空侧伸枪）。
+        // 只喷真实扫描面；薄壳盒保留补面（外壁常无扫描点，靠它才能喷外表面）。
+        if(!isBox && seg.fo.src == 5){
+            ++nDownSkip;
+            fprintf(stderr, "[skip] 面%zu 薄壳双面镜像背面（非盒体件只喷真实扫描面），不布行（内点数 %zu）\n",
+                    si, inl.size());
+            continue;
+        }
         const auto& coverage = observedCoverage[si];
         const bool boundedRectangle = planeFilled[si] && coverage.required;
 
@@ -9733,13 +9727,12 @@ static void spray_traj_core(
             char tag[48];
             std::snprintf(tag, sizeof(tag), "面%zu", si);
             const bool isPlanarFace = !(seg.curved && isCurved);
-            const bool allowFlip = isPlanarFace && !seg.preservedCarrier;
             // 曲面块用逐点法向测自由距离：整块平均法向在强曲面上会把射线擦回自身，
             // 见 measure_gun_free 注释（曲型板曾因此整块拒喷）。平面块仍传 nullptr。
             const std::vector<Vec3>* ln = isPlanarFace ? nullptr : &cn.nor;
             ProfStage psGate("4b0.枪位验收");
             const GunSideVerdict gv = verify_gun_side(Pf, cn.tree, seg, partC,
-                                                      params->standoff, tag, allowFlip, ln);
+                                                      params->standoff, tag, ln);
             if(gv == GUN_SIDE_REJECT && enableCandidateCheck && isPlanarFace &&
                (!seg.fitSupport.empty() || seg.collapsed || (isBox && planeFilled[si])) &&
                seg.fo.angZ <= SPRAYTRAJ_NORMAL_WIN_DEG){
@@ -9755,19 +9748,6 @@ static void spray_traj_core(
                 const double window = seg.fo.isInner == 1 ? SPRAYTRAJ_NORMAL_WIN_DEG : normalWin;
                 if(isBox && seg.fo.angZ > window) boxFaceOutsideWindow[si] = 1;
                 continue;
-            }
-            if(gv == GUN_SIDE_FLIP){
-                if(coverage.required){
-                    // 非水平面翻法向时 u 反向，水平面使用固定 u 时 v 反向。
-                    const bool reverseU = std::hypot(pl.n.x,pl.n.y) > 1e-12;
-                    for(auto& loop : planeLoops[si]) for(auto& p : loop){
-                        if(reverseU) p.x = -p.x;
-                        else p.y = -p.y;
-                    }
-                }
-                ++nGunFlip;
-                fprintf(stderr, "[fix] 面%zu 枪位验收翻转法向：angZ 现 %.1f°（原向一侧枪伸不进去）\n",
-                        si, seg.fo.angZ);
             }
         }
 
