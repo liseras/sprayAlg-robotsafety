@@ -2085,6 +2085,9 @@ static std::vector<int> face_probe_points(const std::vector<Vec3>& P, const Plan
     return s.inl;
 }
 
+static std::vector<int> sample_fitted_face(const std::vector<Vec3>& points,
+                                           const std::vector<int>& indices, const Plane& plane);
+
 // 面级朝向：射线自由空间判材料侧，结果用于面级角度窗口。
 // src 说明置信度：1=射线判定，2=两侧都自由（单层壳，几何二义，按原定向兜底），
 // 3=用户强制翻转。
@@ -2102,6 +2105,16 @@ static FaceOrient classify_face_orientation(const std::vector<Vec3>& P, const Kd
     // 只从贴合当前平面的点取样，吸收进来的深偏面点不代表这张面的朝向。
     std::vector<double> dp, dm;
     const std::vector<int> probe = face_probe_points(P, seg);
+    auto med = [](std::vector<double>& v){
+        if(v.empty()) return -1.0;
+        std::nth_element(v.begin(), v.begin()+v.size()/2, v.end());
+        return v[v.size()/2];
+    };
+    auto trace = [&](int index, const std::vector<char>* ignore){
+        const Vec3 p = P[(size_t)index];
+        dp.push_back(ray_free_dist(P, tree, p + n*0.4, n,        maxFree, hitR, collR, ignore));
+        dm.push_back(ray_free_dist(P, tree, p - n*0.4, n*(-1.0), maxFree, hitR, collR, ignore));
+    };
     const size_t N = probe.size();
     if(N){
         int want = (int)std::min<size_t>(6, N);
@@ -2109,17 +2122,30 @@ static FaceOrient classify_face_orientation(const std::vector<Vec3>& P, const Kd
         for(int i=0;i<want;++i){
             size_t k = (size_t)((double)i/(double)want*(double)N);
             if(k >= N) k = N-1;
-            Vec3 p = P[probe[k]];
-            dp.push_back(ray_free_dist(P, tree, p + n*0.4,  n,          maxFree, hitR, collR));
-            dm.push_back(ray_free_dist(P, tree, p - n*0.4, n*(-1.0),   maxFree, hitR, collR));
+            trace(probe[k], nullptr);
         }
-        auto med = [](std::vector<double>& v){
-            if(v.empty()) return -1.0;
-            std::nth_element(v.begin(), v.begin()+v.size()/2, v.end());
-            return v[v.size()/2];
-        };
         fo.freePlus  = med(dp);
         fo.freeMinus = med(dm);
+    }
+
+    // 冻结面本来朝扫描侧时，单凭近距回波可能把起伏的实测表层当成另一层。
+    // 仅在即将判反时复核，排除本面拟合支撑点，保留侧壁、其他实测层和覆盖扩张点。
+    if(!forceFlip && seg.fixed && !seg.collapsed && !seg.curved && n.z >= 0.9 &&
+       fo.freePlus >= 0.0 && fo.freePlus < nearWall && fo.freeMinus < 0.0 &&
+       seg.fitSupport.size() >= 6){
+        const auto samples = sample_fitted_face(P, probe, seg.pl);
+        std::vector<char> ignore(P.size(), 0);
+        for(int k : seg.fitSupport) ignore[(size_t)k] = 1;
+        dp.clear(); dm.clear();
+        for(int k : samples) trace(k, &ignore);
+        const double plus = med(dp), minus = med(dm);
+        if(samples.size() >= 4 && plus < 0.0 && minus < 0.0){
+            fprintf(stderr, "[face] 冻结面扫描侧定向复核：+n %.1f / -n %.1fmm → 双侧无遮挡，保留扫描侧\n",
+                    fo.freePlus, fo.freeMinus);
+            fo.freePlus = plus;
+            fo.freeMinus = minus;
+            fo.needsScanSideCheck = true;
+        }
     }
 
     // 三态分类：0 = 材料（近挡，薄壁另一层）/ 1 = 腔体（远挡，对面被围住）/ 2 = 外部（无挡）
@@ -6602,6 +6628,10 @@ SPRAYTRAJ_API SprayTrajParams spray_traj_default_params(void){
     // 需要时典型取值：cornerStepGain=0.7、cornerFalloff=8（点距 4mm）。
     p.cornerStepGain = 0.0;
     p.cornerFalloff  = 0.0;
+    // 拐角圆弧化：0 = 关闭（默认不改，保持既有工艺）。典型 2（半径 = 2 × 点距）。
+    p.cornerRoundFactor = 0.0;
+    // 圆角弧采样步长系数：弧上点距 = 系数 × 全局点距；默认 0.5（半个点距一个点）。
+    p.cornerArcStepFactor = 0.5;
     return p;
 }
 
@@ -6783,10 +6813,12 @@ static void filterP2Outliers(std::vector<Vec2>& pts, double link, double farGap,
 }
 
 enum class TrajectoryFailure { Other, NoRows, AngleWindow, CandidatePath, BoxReplan };
+static constexpr double kDefaultMinFaceArea = 400.0; // mm²
 
 static void spray_traj_core(
     const double* xyz, int n, const SprayTrajParams* params, SprayTrajResult* out,
-    TrajectoryFailure& failure, bool enableCandidateCheck, Vec3 aim, double tiltK)
+    TrajectoryFailure& failure, bool enableCandidateCheck, Vec3 aim, double tiltK, Vec3 conveyor,
+    double minFaceArea)
 {
     failure = TrajectoryFailure::Other;
     SprayTrajResult& res = *out;
@@ -6800,6 +6832,8 @@ static void spray_traj_core(
     // 可喷侧参考方向：非 +Z 时先把点云整体旋转到"up = +Z"，出口再转回（见 UpFrame 注释）
     const UpFrame uf = read_up_frame();
     if(tiltK > 0.0) aim = norm(uf.fwd(aim));
+    conveyor = uf.fwd(conveyor);
+    const bool preferUpstream = len(conveyor) > 0.0;
     if(uf.active)
         fprintf(stderr, "[坐标系] 点云按相机系处理：可喷侧 up=(%.2f,%.2f,%.2f) → 入口旋转 %.1f° 到 +Z，出口转回（轨迹仍在原坐标系）\n",
                 uf.up.x, uf.up.y, uf.up.z, uf.ang*180.0/3.141592653589793);
@@ -6940,227 +6974,111 @@ static void spray_traj_core(
         PlaneSeg seg; seg.pl=pl; seg.inl=inl; segs.push_back(std::move(seg));
     }
 
-    // 过滤零碎小平面：主面之外的面点数占比 < 3% 视为碎面丢弃。
-    // 否则顺序 RANSAC 会切出几百点的碎面，各自生成零散轨迹，
-    // 视觉上"乱七八糟"。折型板翻边/槽型盘凸边/深槽侧壁都是占比>3%的实体结构，
-    // 不会误删；几百点的小碎面（噪声、槽底碎片）占比<3%被正确丢弃。
-    //
-    // ⚠ 但"点数占比"单独不足以判碎面：它会把【朝向独立的真实结构】误杀。
-    // 实测（cao 槽型盘）：66.1° 的侧壁 578 点，占比 2.75% < 3%，被当成碎面删掉；
-    // 而 flat=30 时同一个侧壁因残点归并多吸了点（750 点）就活了 —— 表现为
-    // "阈值放大反而面更多"，与用户"阈值越大越能合并"的语义正好相反。
-    // 判据修正：与主面夹角 > 40°（陡壁/翻边/裙边）视为独立结构，只要求绝对点数下限，
-    // 不参与占比竞赛。近共面（<40°）的碎片仍然按 3% 丢弃——那才是区域生长产生的碎屑。
-    // ⚠ 而"独立朝向"豁免本身又会放过另一类东西：**两个面的交棱处的过渡带**。
-    // 现场实测（p006 tray 件）：0.1° 主面 + 51°/67° 两个侧壁的交角附近，区域生长切出
-    // 一条 379 点的窄带，拟合法向夹在主面与侧壁之间（51° 偏差），因此命中"独立朝向"
-    // 豁免被保留。但这条带子的真实几何是 165.8 × 5.5 mm —— 宽只有 5.5mm，
-    // 比重建栅格（kReconGap=12mm）还窄，重建时整条带被压成一个 10×10 的方格
-    // （重建面积 100mm²，而按点密度本该 ~900mm²），随后在这个方格上布 1 行、
-    // 并为此多出 2 处面间过渡（额外抬枪空移）。视觉上就是"大面上贴着一小块垃圾"。
-    //
-    // 判据（两条同时成立才丢，缺一不可）：
-    //   ① 面内**窄向宽度** < 重建栅格 kReconGap。不是调参数字，而是"这套重建分辨率
-    //      能不能表达该面"的硬下限：窄向跨度不足一个栅格时该面必然退化成单个 cell
-    //      方块（本例重建面积 10×10=100mm²，而按点密度本该 ~900mm²），轮廓与布行
-    //      都已失去几何意义。
-    //   ② 它是**冗余**的：该面绝大多数点落在另一个更大面的平面附近（中位距离很小），
-    //      且法向与那个面只差十几度 —— 即它本来就是那个面的一部分，只是被区域生长
-    //      沿条带切了出来（本例：与面1法向仅差 16.2°，点到面1中位距离 1.6mm）。
-    //   加②的理由：只按宽度会误杀**真实窄结构**——窄筋/窄翻边同样比栅格窄，
-    //   但它们立在工件本体上（离邻近平面十几到几十毫米）、法向与邻面近乎垂直，
-    //   ②不成立，于是被保住。两条 AND 起来，误删面只会来自"与邻面共面且窄于栅格"，
-    //   这种面本来就喷不出独立内容。
-    //   仍然只对靠 distinct 豁免才活下来的面（!big）生效：占比 ≥3% 的窄面可能是
-    //   工件本体或主面，误删会整件漏喷，不放行这条。
-    auto inPlaneExtents = [](const std::vector<Vec3>& P, const std::vector<int>& idx,
-                             Vec3 n, double& wNarrow, double& wLong)->bool{
-        if(idx.size() < 12) return false;
-        n = norm(n);
-        Vec3 ax = std::fabs(n.z) < 0.9 ? Vec3{0,0,1} : Vec3{1,0,0};
-        Vec3 u = norm(cross(n, ax));
-        if(len(u) < 0.5) return false;
-        Vec3 v = cross(n, u);
-        double mu=0, mv=0;
-        for(int k : idx){ mu += dot(P[k],u); mv += dot(P[k],v); }
-        mu /= (double)idx.size(); mv /= (double)idx.size();
-        double suu=0, suv=0, svv=0;
-        for(int k : idx){
-            double a = dot(P[k],u)-mu, b = dot(P[k],v)-mv;
-            suu += a*a; suv += a*b; svv += b*b;
-        }
-        const double th = 0.5*std::atan2(2.0*suv, suu-svv);
-        const double c = std::cos(th), sn = std::sin(th);
-        std::vector<double> pa, pb;
-        pa.reserve(idx.size()); pb.reserve(idx.size());
-        for(int k : idx){
-            double a = dot(P[k],u)-mu, b = dot(P[k],v)-mv;
-            pa.push_back( a*c + b*sn);   // 面内主轴
-            pb.push_back(-a*sn + b*c);   // 面内次轴
-        }
-        // 2%~98% 分位跨度：抗端点毛刺（掠射边缘会甩出几个孤立点把极值带飞）
-        auto spread=[](std::vector<double>& z)->double{
-            const size_t lo = (size_t)(z.size()*0.02);
-            const size_t hi = std::min(z.size()-1, (size_t)(z.size()*0.98));
-            std::nth_element(z.begin(), z.begin()+lo, z.end());
-            const double a0 = z[lo];
-            std::nth_element(z.begin()+lo, z.begin()+hi, z.end());
-            return z[hi]-a0;
+    // 用面内实测点的投影凸包估计面积。用外包面积做碎面预筛，避免低密度或断续采样
+    // 刚好落在几个扫描条上时，被按占用格或点数缩小。真实轮廓和孔洞仍由重建阶段处理。
+    auto filterFragments = [&](bool finalPass){
+        if(segs.size() <= 1) return;
+
+        struct Footprint {
+            Vec3 u, v;
+            std::vector<Vec2> hull;
+            double area = 0.0;
+            double width = 0.0;
         };
-        const double a1 = spread(pa), b1 = spread(pb);
-        wLong   = std::max(a1,b1);
-        wNarrow = std::min(a1,b1);
-        return true;
-    };
-
-    if(segs.size() > 1){
-        size_t maxIdx=0; for(size_t i=1;i<segs.size();++i)
-            if(segs[i].inl.size() > segs[maxIdx].inl.size()) maxIdx=i;
-        double total = (double)Pf.size();
-        const Plane& mainPl = segs[maxIdx].pl;
-        const size_t absFloor = std::max<size_t>(80, (size_t)(total*0.005));
-        // 元数据快照：下面的 keep.push_back(std::move(s)) 会把已判定的面的 inl 搬空，
-        // 之后再回头查 segs[j].inl.size() 全是 0 —— "找宿主面"就永远找不到。
-        struct SegMeta { size_t n; Plane pl; };
-        std::vector<SegMeta> meta(segs.size());
-        for(size_t i=0;i<segs.size();++i){ meta[i].n = segs[i].inl.size(); meta[i].pl = segs[i].pl; }
-        // 排查用：把每张面的"占比/夹角/面内尺寸/是否 big/distinct"打出来。
-        // 只看不判，判定逻辑在下面；没有这条日志时无法解释"为什么这个碎块没被丢"。
-        if(const char* d=std::getenv("SPRAYTRAJ_DUMP")) if(d[0]=='1'){
-            fprintf(stderr, "[dbg] 碎面判定: 参与分割总点数=%zu 面数=%zu\n", Pf.size(), segs.size());
-            for(size_t i=0;i<meta.size();++i){
-                double wN=0, wL=0;
-                bool okE = inPlaneExtents(Pf, segs[i].inl, meta[i].pl.n, wN, wL);
-                double ratio = (double)meta[i].n/(double)Pf.size();
-                double angMain = std::acos(std::min(1.0,std::fabs(dot(meta[i].pl.n,mainPl.n))))*180.0/3.141592653589793;
-                bool bigI = ratio >= 0.03;
-                bool disI = (angMain > 40.0) && (meta[i].n >= absFloor);
-                fprintf(stderr, "[dbg]   面%zu 点数=%zu 占比=%.2f%% 与主面夹角=%.1f° 面内=%s %.1f x %.1fmm big=%d distinct=%d\n",
-                        i, meta[i].n, ratio*100.0, angMain, okE?"":"?", okE?wN:-1.0, okE?wL:-1.0,
-                        (int)bigI, (int)disI);
+        std::vector<Footprint> footprints(segs.size());
+        for(size_t i=0; i<segs.size(); ++i){
+            const auto& seg = segs[i];
+            auto& shape = footprints[i];
+            const Vec3 n = seg.pl.n;
+            shape.u = norm(cross(n, std::fabs(n.z) < 0.9 ? Vec3{0,0,1} : Vec3{1,0,0}));
+            shape.v = cross(n, shape.u);
+            std::vector<Vec2> uv;
+            uv.reserve(seg.inl.size());
+            for(int k : seg.inl){
+                const Vec3 p = Pf[k] - seg.pl.c;
+                uv.push_back({dot(p,shape.u), dot(p,shape.v)});
             }
+            shape.hull = convexHull(std::move(uv));
+            shape.area = std::fabs(polyArea2(shape.hull));
+            shape.width = minRectShortSide(shape.hull);
         }
-        std::vector<PlaneSeg> keep;
-        // 碎面口径（用户 2026-11-20 拍板，2026-12-15 收紧）：命中**任一**碎面特征即丢，不再要求三条全中。
-        //   F1 点数占比 < 3%
-        //   F2 面内窄向宽度 < 重建栅格 kReconGap（重建时必然压成单格，轮廓与布行都失去意义）
-        //   F3 贴住某个更大的同向面（夹角<25° 且 点到该面中位距离<=5mm）→ 被切出来的冗余带
-        // 2026-12-15 用户口径：**小面就是要过滤，没有朝向豁免**。
-        //   原先"与主面夹角>40° 且窄向宽度>=栅格"的独立朝向小面被当真实结构保留，
-        //   实测在细长薄壁件上会让顶部两小块只出 31.7mm/9 点的孤立小段（cloud-export3）。
-        //   D5 改为只看点数占比：非主面、占比 < fragShare 一律丢（环带面仍走 isRingFace 豁免）。
-        // 回退：SPRAYTRAJ_FRAG_AND=1 走旧的全中口径，便于 A/B。
-        const bool fragAnd = (std::getenv("SPRAYTRAJ_FRAG_AND") != nullptr);
-        // 碎面短边阈值：与重建栅格对齐（重建表达不了一个栅格宽以下的面）。
-        // 可用 SPRAYTRAJ_FRAG_SHORT 覆盖。
-        double fragShort = kReconGap;
+
+        const auto largest = std::max_element(footprints.begin(), footprints.end(),
+            [](const Footprint& a, const Footprint& b){ return a.area < b.area; });
+        const size_t main = (size_t)std::distance(footprints.begin(), largest);
+        double minWidth = kReconGap;
         if(const char* e = std::getenv("SPRAYTRAJ_FRAG_SHORT")){
-            const double v = std::atof(e);
-            if(v > 0.0) fragShort = v;
+            const double value = std::atof(e);
+            if(value > 0.0) minWidth = value;
         }
-        // 点数占比阈值（用户 2026-11-20 14:19 从 3% 拉到 10%）。
-        // 理由：轨迹要尽量简洁，不是所有小面都值得喷——只出一两行的小面，
-        // 喷了只是给机器人加一堆换行/抬枪，膜厚收益可以忽略。
-        // 3% 那条在 p047 上正好被"2593/79270=3.3%"擦边放行，属于阈值定得太窄。
-        double fragShare = 0.10;
-        if(const char* e = std::getenv("SPRAYTRAJ_FRAG_SHARE")){
-            const double v = std::atof(e);
-            if(v > 0.0) fragShare = v;
+        const bool keepRings = !std::getenv("SPRAYTRAJ_RING_KEEP") ||
+                               std::atoi(std::getenv("SPRAYTRAJ_RING_KEEP")) != 0;
+        const bool dbg = std::getenv("SPRAYTRAJ_DUMP") != nullptr;
+        const double sameDirection = std::cos(8.0*3.141592653589793/180.0);
+        std::vector<char> dropped(segs.size(), 0);
+        size_t removed = 0;
+        for(size_t i=0; i<segs.size(); ++i){
+            const auto& seg = segs[i];
+            const auto& shape = footprints[i];
+            if(dbg)
+                fprintf(stderr, "[split] %s面%zu: 投影面积 %.1fmm²，宽 %.1fmm，实测点 %zu\n",
+                        finalPass ? "终检 " : "", i, shape.area, shape.width, seg.inl.size());
+            if(i == main) continue;
+
+            const bool narrow = shape.width < minWidth;
+            const bool small = shape.area < minFaceArea;
+            bool redundant = false;
+            size_t host = segs.size();
+            for(size_t j=0; j<segs.size(); ++j){
+                if(footprints[j].area <= shape.area + 1e-6) continue;
+                if(segs[j].fo.src == 5 && seg.fo.src != 5) continue;
+                const auto& other = segs[j].pl;
+                if(std::fabs(dot(seg.pl.n, other.n)) < sameDirection) continue;
+
+                // 共面但分开的实物不能互相当宿主。中位数只统计投影落入宿主轮廓的点。
+                const auto& otherShape = footprints[j];
+                std::vector<double> distances;
+                distances.reserve(seg.inl.size());
+                for(int index : seg.inl){
+                    const Vec3 p = Pf[index] - other.c;
+                    if(pointInPoly({dot(p,otherShape.u),dot(p,otherShape.v)}, otherShape.hull))
+                        distances.push_back(std::fabs(dot(p, other.n)));
+                }
+                if(distances.empty() || distances.size()*2 < seg.inl.size()) continue;
+                auto middle = distances.begin() + distances.size()/2;
+                std::nth_element(distances.begin(), middle, distances.end());
+                if(*middle <= 5.0){ redundant = true; host = j; break; }
+            }
+            if(!narrow && !small && !redundant) continue;
+            if(!finalPass && keepRings && (small || redundant)){
+                std::vector<Vec2> uv;
+                uv.reserve(seg.inl.size());
+                for(int k : seg.inl){
+                    const Vec3 p = Pf[k] - seg.pl.c;
+                    uv.push_back({dot(p,shape.u), dot(p,shape.v)});
+                }
+                BandUV band;
+                if(detect_band_uv(uv, band)){
+                    fprintf(stderr, "[split] 保留环带面%zu：投影面积 %.1fmm²\n", i, shape.area);
+                    continue;
+                }
+            }
+            dropped[i] = 1;
+            ++removed;
+            fprintf(stderr, "[split] %s丢弃碎面%zu：投影面积 %.1fmm²（面积下限 %.1fmm²），"
+                            "宽 %.1fmm，实测点 %zu，命中[%s%s%s]\n",
+                    finalPass ? "终检 " : "", i, shape.area, minFaceArea, shape.width, seg.inl.size(),
+                    narrow ? "D1短边 " : "", small ? "D5面积 " : "", redundant ? "D6同面重叠 " : "");
+            if(redundant) fprintf(stderr, "[split]   D6 宿主面%zu\n", host);
         }
-        size_t fragDropPts = 0, nFragDrop = 0;
-        for(size_t i=0;i<segs.size();++i){
-            PlaneSeg& s = segs[i];
-            const double ratio = (double)meta[i].n/total;
-            const double angMain = std::acos(std::min(1.0, std::fabs(dot(meta[i].pl.n, mainPl.n))))*180.0/3.141592653589793;
-            const bool big      = ratio >= 0.03;
-            const bool major    = ratio >= fragShare;                   // 10%：够一块"面"的分量
-            const bool distinct = (angMain > 40.0) && (meta[i].n >= absFloor);
-            double wN=0, wL=0;
-            const bool okE = inPlaneExtents(Pf, s.inl, meta[i].pl.n, wN, wL);
-
-            // F3：找"更大且近同向"的宿主面，并量点到它的中位距离
-            size_t hostIdx = meta.size();
-            double hostAng = 0.0, dMed = 1e18;
-            for(size_t j=0;j<meta.size();++j){
-                if(j==i || meta[j].n <= meta[i].n) continue;
-                double a = std::acos(std::min(1.0, std::fabs(dot(meta[j].pl.n, meta[i].pl.n))))*180.0/3.141592653589793;
-                if(a < 25.0){ hostIdx=j; hostAng=a; break; }
-            }
-            if(hostIdx < meta.size()){
-                const Plane& hp = meta[hostIdx].pl;
-                std::vector<double> dd; dd.reserve(s.inl.size());
-                for(int k : s.inl) dd.push_back(std::fabs(dot(Pf[k], hp.n) + hp.d));
-                std::nth_element(dd.begin(), dd.begin()+dd.size()/2, dd.end());
-                dMed = dd[dd.size()/2];
-            }
-            // 三条独立判据（用户 2026-11-20 定稿口径）
-            const bool d1 = okE && (wN < fragShort);                   // 短边 < 阈值（无条件丢）
-            // D5：点数占比 < fragShare(默认10%) → 小面，一律丢（不看与主面的夹角，无朝向豁免）。
-            const bool d5 = (!major);
-            const bool d6 = (hostIdx < meta.size()) && (hostAng < 25.0) && (dMed <= 5.0);  // 夹角小且距离近
-            const bool isMainFace = (i == maxIdx);
-
-            // ---- 环形 / 类环形豁免（用户 2026-11-20 14:23：要考虑环形、类环形）----
-            // D5「占比小 + 近共面」会误杀环带：一圈凸筋、方框焊环、跑道环的面积确实小、
-            // 法向也确实和主面平行（很多还是同向抬高的筋），但它的轨迹是**一圈闭合路径**，
-            // 不是一两行直线；按碎面丢掉 = 整圈漏喷。D6「贴着更大的同向面」同样会误杀
-            // 抬高的细环筋（环贴着主面、中位距离只有 1~3mm）。
-            // 判据与轨迹侧的 ring/loop 同源（detect_band_uv）：中间是空的、带宽窄、
-            // 方位绕成圈 → 是环，保留，交给环形布行。
-            bool isRingFace = false;
-            if(!isMainFace && (d5 || d6) &&
-               !(std::getenv("SPRAYTRAJ_RING_KEEP") && std::atoi(std::getenv("SPRAYTRAJ_RING_KEEP")) == 0)){
-                const Vec3 nb = meta[i].pl.n;
-                Vec3 t1 = (std::fabs(nb.z) < 0.9) ? cross(nb, Vec3{0,0,1}) : cross(nb, Vec3{1,0,0});
-                t1 = norm(t1);
-                const Vec3 t2 = cross(nb, t1);
-                const Vec3 c0 = meta[i].pl.c;
-                std::vector<Vec2> uvq; uvq.reserve(s.inl.size());
-                for(int k : s.inl){ const Vec3 q = Pf[k] - c0; uvq.push_back(Vec2{dot(q,t1), dot(q,t2)}); }
-                BandUV bi;
-                isRingFace = detect_band_uv(uvq, bi);
-                if(isRingFace)
-                    fprintf(stderr, "[split] 保留环带面: 点数=%zu (占比%.1f%%, 与主面夹角%.1f°) "
-                                    "内径%.1f 外径%.1f 带宽%.1f(垂直) 方位%.0f%% → 绕环布行，不按碎面丢\n",
-                            meta[i].n, ratio*100.0, angMain,
-                            bi.rInMed, bi.rOutMed, bi.wPerp, bi.closure*100.0);
-            }
-
-            bool drop = false;
-            if(fragAnd){                       // 旧口径（A/B 用）
-                const bool f2 = okE && (wN < kReconGap);
-                const bool f3 = (hostIdx < meta.size()) && (dMed <= 5.0);
-                if(!big && distinct){
-                    if(f2 && f3) drop = true;
-                    else if(f2) fprintf(stderr, "[split] 保留窄面: 点数=%zu 面内宽=%.1fmm < 栅格%.0fmm，"
-                                                "但不存在共面宿主面 → 真实窄结构（窄筋/翻边），不丢\n",
-                                        meta[i].n, wN, kReconGap);
-                } else drop = (!big && !distinct);
-            } else {                           // 新口径：任一命中即丢（小面无豁免）
-                drop = !isMainFace && !isRingFace && (d1 || d5 || d6);
-            }
-
-            if(drop){
-                char why[96]; why[0]=0;
-                if(d1) strcat(why, "D1短边<阈值 ");
-                if(d5) strcat(why, "D5小面（占比<阈值） ");
-                if(d6) strcat(why, "D6夹角小且距离近 ");
-                fprintf(stderr, "[split] 丢弃碎面: 点数=%zu (占比%.1f%%, 与主面夹角%.1f°, "
-                                "面内%.1f×%.1fmm, 短边阈值%.0fmm%s) 命中[%s]\n",
-                        meta[i].n, ratio*100.0, angMain, okE?wN:-1.0, okE?wL:-1.0, fragShort,
-                        (hostIdx<meta.size()) ? "" : " 无同向宿主", why);
-                if(d6) fprintf(stderr, "[split]   D6 佐证: 宿主=面%zu 夹角=%.1f° 点到宿主面中位距离=%.2fmm\n",
-                               hostIdx, hostAng, dMed);
-                fragDropPts += meta[i].n; ++nFragDrop;
-                continue;
-            }
-            keep.push_back(std::move(s));
-        }
-        if(nFragDrop && fragDropPts*100.0/(double)total > 40.0)
-            fprintf(stderr, "[split] ⚠ 碎面过滤丢弃 %zu 面 / 占 %.1f%% 的点（>40%%），请复核是否误删真实结构\n",
-                    nFragDrop, fragDropPts*100.0/(double)total);
-        if(!keep.empty()) segs = std::move(keep);
-    }
+        if(removed == 0) return;
+        std::vector<PlaneSeg> kept;
+        kept.reserve(segs.size() - removed);
+        for(size_t i=0; i<segs.size(); ++i)
+            if(!dropped[i]) kept.push_back(std::move(segs[i]));
+        segs = std::move(kept);
+    };
+    filterFragments(false);
 
     // 法向定向：统一保证各面法向朝 +Z 半球（俯视相机外表面朝上），
     // 每个平面分别判向（折型板的两面法向可能相反，需各自翻转）。
@@ -7947,72 +7865,8 @@ static void spray_traj_core(
                           nDual, shT, segs.size());
     }
 
-    // ===== 碎面终检（2026-11-20）：拆段/补背面之后**新造出来**的面必须再过一遍 =====
-    // 上面那轮过滤只筛"区域生长的原始面"。5166 的薄壁拆段、上方的薄壳双面都在它之后
-    // 新造面（一个宽面被拆成两条窄带、或按壁厚补出背面），这些面从未被 D1/D5/D6 判过：
-    // 判据看的是拆之前那整块（宽度够、占比够），拆完的小片自然全部过关。
-    // 现场表现就是"短边只有几毫米、或贴着大面的小平面，照样进清单并布出一行"。
-    // 这里用完全相同的口径补一次，只对**衍生面**生效（主面永远保留）。
-    if(segs.size() > 1){
-        size_t maxIdx2 = 0;
-        for(size_t i=1;i<segs.size();++i)
-            if(segs[i].inl.size() > segs[maxIdx2].inl.size()) maxIdx2 = i;
-        const double total2 = (double)Pf.size();
-        const Plane& mainPl2 = segs[maxIdx2].pl;
-        double fragShort2 = kReconGap;
-        if(const char* e = std::getenv("SPRAYTRAJ_FRAG_SHORT")){
-            const double v = std::atof(e);
-            if(v > 0.0) fragShort2 = v;
-        }
-        // 与第一级同一口径（2026-12-15）：小面一律过滤，无朝向豁免。
-        double fragShare2 = 0.10;
-        if(const char* e = std::getenv("SPRAYTRAJ_FRAG_SHARE")){
-            const double v = std::atof(e);
-            if(v > 0.0) fragShare2 = v;
-        }
-        std::vector<double> wN2(segs.size(), -1.0), wL2(segs.size(), -1.0);
-        for(size_t i=0;i<segs.size();++i){
-            double a=0,b=0;
-            if(inPlaneExtents(Pf, segs[i].inl, segs[i].pl.n, a, b)){ wN2[i]=std::min(a,b); wL2[i]=std::max(a,b); }
-        }
-        std::vector<char> drop2(segs.size(), 0);
-        for(size_t i=0;i<segs.size();++i){
-            if(i == maxIdx2) continue;
-            const double ratio = (double)segs[i].inl.size()/total2;
-            const double angMain = std::acos(std::min(1.0, std::fabs(dot(segs[i].pl.n, mainPl2.n))))*180.0/3.141592653589793;
-            const bool okE = wN2[i] > 0.0;
-            const bool d1 = okE && (wN2[i] < fragShort2);
-            const bool d5 = ratio < fragShare2;                 // 小面一律丢（无朝向豁免）
-            bool d6 = false; size_t host=segs.size(); double hAng=0.0, dMed=1e18;
-            for(size_t j=0;j<segs.size();++j){
-                if(j==i || segs[j].inl.size() <= segs[i].inl.size()) continue;
-                const double a = std::acos(std::min(1.0, std::fabs(dot(segs[j].pl.n, segs[i].pl.n))))*180.0/3.141592653589793;
-                if(a < 25.0){ host=j; hAng=a; break; }
-            }
-            if(host < segs.size()){
-                std::vector<double> dd; dd.reserve(segs[i].inl.size());
-                for(int k : segs[i].inl) dd.push_back(std::fabs(dot(Pf[k], segs[host].pl.n) + segs[host].pl.d));
-                std::nth_element(dd.begin(), dd.begin()+dd.size()/2, dd.end());
-                dMed = dd[dd.size()/2];
-                d6 = (dMed <= 5.0);
-            }
-            if(d1 || d6 || d5){
-                drop2[i] = 1;
-                fprintf(stderr, "[split] 终检丢弃衍生面: 点数=%zu (占比%.1f%%, 与主面夹角%.1f°, "
-                                "面内%.1f×%.1fmm) 命中[%s%s%s]\n",
-                        segs[i].inl.size(), ratio*100.0, angMain, wN2[i], wL2[i],
-                        d1?"D1短边 ":"", d5?"D5小面 ":"", d6?"D6贴同向大面 ":"");
-                if(d6) fprintf(stderr, "[split]   终检 D6: 宿主=面%zu 夹角=%.1f° 中位距离=%.2fmm\n", host, hAng, dMed);
-            }
-        }
-        size_t nD = 0; for(char c : drop2) if(c) ++nD;
-        if(nD){
-            std::vector<PlaneSeg> keep2; keep2.reserve(segs.size()-nD);
-            for(size_t i=0;i<segs.size();++i) if(!drop2[i]) keep2.push_back(std::move(segs[i]));
-            if(!keep2.empty()){ segs = std::move(keep2); fprintf(stderr, "[split] 终检: 衍生面 %zu → 剩 %zu 面\n", nD, segs.size()); }
-            else fprintf(stderr, "[split] 终检: 衍生面 %zu 面全部命中，但会清空面集 → 放弃本次终检\n", nD);
-        }
-    }
+    // 拆层和补面之后，重新核对几何尺寸。
+    filterFragments(true);
 
     // 调试：每个面的内点单独写一份 ply（SPRAYTRAJ_FACE_PLY=<目录>）。
     // 用途：现场说"这几个小片为什么没过滤"时，先确认它到底属于哪个面 ——
@@ -11054,6 +10908,23 @@ static void spray_traj_core(
         // 蛇形端点
         struct Seg2 { Vec2 a,b; };
         std::vector<Seg2> segs2;
+        bool reverseFirstRow = false;
+        if(preferUpstream && !isBox && !ringMode && !loopMode && !routeAroundVoid &&
+           !sparseDisconnected[si] && bestRows.size() >= 2 && bestRows.size()%2 == 0 &&
+           std::adjacent_find(bestRows.begin(), bestRows.end(), [](const Row& a, const Row& b){
+               return a.segIdx != b.segIdx || a.yc >= b.yc;
+           }) == bestRows.end()){
+            // 偶数行的蛇形首尾在同一侧。先选首行方向，确保可从较下游的一侧进刀。
+            const auto projection = [&](double x, double y){
+                const Vec2 q = rotInv({x,y});
+                return dot(u*q.x + v*q.y, conveyor);
+            };
+            const Row& first = bestRows.front();
+            const Row& last = bestRows.back();
+            const double left = std::max(projection(first.xs,first.yc), projection(last.xs,last.yc));
+            const double right = std::max(projection(first.xe,first.yc), projection(last.xe,last.yc));
+            reverseFirstRow = right > left + 1e-6;
+        }
         if(ringMode){
             // 同心圆：每圈首尾闭合，相邻圈反向下刀，圈间只在角度 0 处横移 w/nRing。
             // 圈间那一小段也要按点距插点 —— 实测 2 圈时跳 12mm（pstep 的 3 倍），
@@ -11132,7 +11003,7 @@ static void spray_traj_core(
         if(!ringMode && !loopMode)
         for(size_t i=0;i<bestRows.size();++i){
             Vec2 a{bestRows[i].xs, bestRows[i].yc}, b{bestRows[i].xe, bestRows[i].yc};
-            if(i%2==1) std::swap(a,b);
+            if((i%2==1) != reverseFirstRow) std::swap(a,b);
             segs2.push_back({a,b});
         }
         const bool connDbg = std::getenv("SPRAYTRAJ_CONN_DBG") != nullptr;
@@ -11392,7 +11263,7 @@ static void spray_traj_core(
                     }
                     // 同一凸轮廓内的行和直折返全在实体内。
                     if(hi-lo < std::max(0.5*L,10.0)) continue;
-                    for(bool reverse : {false,true}){
+                    for(bool reverse : {reverseFirstRow,!reverseFirstRow}){
                         std::vector<Seg2> snake;
                         double sprayLength = 0.0;
                         for(size_t r=0; r<ys.size(); ++r){
@@ -13272,9 +13143,14 @@ static void spray_traj_core(
     // 加密只看几何转角，不看开枪/关枪（spray）：关枪空移段的急拐角同样需要加密，
     // 插点沿用原线段的枪状态（两端都开枪=喷点，否则为空移点）。
     // 两个参数任一 <=0 → 整段跳过，输出与引入前逐位一致（配置 0 = 不改）。
+    // 圆角启用（cornerRoundFactor > 0）时整段跳过：拐角加密加的点会被后面的圆角圆弧化
+    // 整段替换丢弃，做了也是白做；圆角关闭时才用拐角加密平顺尖角。
     //   gain：拐角最小间距 = pointSpacing × (1 - gain × 角度权重)，权重 20°→0、90°及以上→1。
     //   falloff：沿轨迹前后各延伸这么长的弧长做余弦过渡，决定"变化率"（越小过渡越急）。
-    if(params->cornerStepGain > 0.0 && params->cornerFalloff > 0.0 && allPts.size() > 2){
+    if(params->cornerRoundFactor > 0.0 && params->cornerStepGain > 0.0 && params->cornerFalloff > 0.0){
+        fprintf(stderr, "[拐角加密] 圆角已启用(系数%.2f)，跳过拐角加密\n", params->cornerRoundFactor);
+    }
+    if(params->cornerRoundFactor <= 0.0 && params->cornerStepGain > 0.0 && params->cornerFalloff > 0.0 && allPts.size() > 2){
         const double gain = std::min(0.85, std::max(0.0, params->cornerStepGain));
         const double R    = std::max(1e-3, params->cornerFalloff);
         const size_t  N    = allPts.size();
@@ -13342,6 +13218,111 @@ static void spray_traj_core(
         }
     }
 
+    // ================= 拐角圆弧化（2026-12-19 现场需求：真正把尖角磨圆） =================
+    // 与上面的"拐角加密"本质区别：加密只加不减、不改几何（尖角依旧尖）；这里把拐点连同
+    // 两侧直线段换成一段真圆弧，圆弧上的点用球面插值姿态，逐弦做枪体净空校验。
+    // R = cornerRoundFactor × 全局点距；切点长 T = R·tan(转角/2)（内角口径见 h 文件）。
+    // 两侧直线不够长、或净空不过的拐角**自动跳过**（按较短侧收缩半径，放不下就不圆）。
+    // cornerRoundFactor <= 0 → 整段跳过，输出与引入前逐位一致。
+    // 角度：5°~175° 都圆（用户明确"不管多少度"）；175° 以上近掉头 T→∞ 数学上无解，跳过。
+    if(params->cornerRoundFactor > 0.0 && allPts.size() > 2){
+        const double R = std::max(1e-3, params->cornerRoundFactor * pstep);
+        // 圆角弧采样步长由系数控制（系数 × 全局点距），不再硬编码 1mm 上限。
+        // <=0 时按默认系数 0.5（半个点距一个点），仍随点距缩放，不回落任何固定毫米值。
+        const double arcStep = (params->cornerArcStepFactor > 0.0
+            ? params->cornerArcStepFactor : 0.5) * pstep;
+        const double D2R = 3.141592653589793/180.0;
+        const double MIN_TURN = 5.0*D2R, MAX_TURN = 175.0*D2R;
+        const size_t  N = allPts.size();
+        // 等距采样块的同名 lambda 在其作用域外不可见，此处按同一口径重建。
+        auto positionOf = [](const PlannedPoint& p){ return Vec3{p.x, p.y, p.z}; };
+        auto axisOf     = [](const PlannedPoint& p){ return norm(Vec3{p.i, p.j, p.k}); };
+        auto poseAt = [&](const PlannedPoint& a, const PlannedPoint& b, double t, const Vec3& pos){
+            const Vec3 axis = slerpU(axisOf(a), axisOf(b), t);
+            PlannedPoint point = t < 0.5 ? a : b;
+            point.x = pos.x; point.y = pos.y; point.z = pos.z;
+            point.i = axis.x; point.j = axis.y; point.k = axis.z;
+            return point;
+        };
+        auto sameProcess = [](const PlannedPoint& a, const PlannedPoint& b){
+            return a.spray == b.spray && a.speed == b.speed;
+        };
+        auto checkedChord = [&](const Vec3& a, const Vec3& b, bool spray){
+            const double clearance = spray ? gunClearEff : std::max(moveClear, gunClearEff);
+            return usedCandidateCheck ? candidateSegmentClear(a, b, clearance)
+                                      : segClearGe(a, b, clearance) && !segCrossFace(a, b);
+        };
+        auto Pt = [&](size_t k)->Vec3{ return positionOf(allPts[k]); };
+        std::vector<PlannedPoint> arcRounded;
+        arcRounded.reserve(N + 64);
+        size_t submitted = 0;
+        int nRound=0, nSkipShort=0, nSkipClear=0;
+        for(size_t i=1; i+1<N; ++i){
+            // 只圆开枪喷涂段，口径与"换面圆滑"一致：同 spray/speed、端点不碰
+            if(!allPts[i].spray) continue;
+            if(!sameProcess(allPts[i-1], allPts[i]) || !sameProcess(allPts[i], allPts[i+1])) continue;
+            const Vec3 C = Pt(i);
+            const Vec3 u = norm(C - Pt(i-1)), v = norm(Pt(i+1) - C);   // 入/出方向
+            const double turn = std::acos(std::clamp(dot(u,v), -1.0, 1.0));
+            if(turn < MIN_TURN || turn > MAX_TURN) continue;
+            const double T = R * std::tan(0.5*turn);
+            if(!std::isfinite(T) || T < 1e-6){ ++nSkipShort; continue; }
+            // 沿两边找直线锚点：方向贴合（≥0.985 cos）且同过程，累计到切点长 T
+            auto onLeg = [&](size_t j, const Vec3& dir)->bool{
+                const Vec3 d = Pt(j) - C;
+                const double dl = len(d);
+                return dl > 1e-9 && dot(d, dir) >= 0.985*dl;
+            };
+            size_t L=i; double accL=0.0;
+            for(size_t j=i; j>0 && j-1>=submitted; --j){
+                if(!sameProcess(allPts[i], allPts[j-1]) || !onLeg(j-1, u*(-1.0))) break;
+                L=j-1; accL=len(Pt(L)-C);
+                if(accL >= T) break;
+            }
+            size_t H=i; double accR=0.0;
+            for(size_t j=i; j+1<N; ++j){
+                if(!sameProcess(allPts[i], allPts[j+1]) || !onLeg(j+1, v)) break;
+                H=j+1; accR=len(Pt(H)-C);
+                if(accR >= T) break;
+            }
+            if(accL < T || accR < T){ ++nSkipShort; continue; }
+            // 两侧都能容纳；按较短边收缩半径，保证是真圆弧而非削出来的折线
+            const double Re = std::min(R, std::min(accL, accR)/std::tan(0.5*turn));
+            const double Te = Re * std::tan(0.5*turn);
+            const Vec3 A = C - u*Te, B = C + v*Te;          // 入/出切点
+            const Vec3 inner = v - u*dot(u,v);              // 转弯内侧法向
+            if(len(inner) < 1e-9){ ++nSkipShort; continue; }
+            const Vec3 O = A + norm(inner)*Re;              // 圆心
+            const Vec3 aDir = norm(A-O), bDir = norm(B-O);
+            // 圆心角 = 偏转角 turn（u→v），弧长 = Re·turn；旧代码写 π−turn 把弧长放大了
+            // (π−turn)/turn 倍（小转角可达十几倍），再除以 1mm 硬编码就采样出一串 0.1mm 微点。
+            const double arcLen = Re*turn;
+            const int samples = std::max(4, (int)std::ceil(arcLen/std::max(1e-3, arcStep)));
+            std::vector<PlannedPoint> arc;
+            arc.reserve(samples+1);
+            arc.push_back(poseAt(allPts[L], allPts[H], 0.0, A));
+            bool clear = true;
+            for(int k=1; k<=samples; ++k){
+                const double t=(double)k/samples;
+                const Vec3 pos = O + slerpU(aDir, bDir, t)*Re;
+                if(!checkedChord(positionOf(arc.back()), pos, true)){ clear=false; break; }
+                arc.push_back(k==samples ? poseAt(allPts[L], allPts[H], 1.0, B)
+                                         : poseAt(allPts[L], allPts[H], t, pos));
+            }
+            if(!clear){ ++nSkipClear; continue; }
+            // 提交 [submitted, L] 原文 + 圆弧；H 留给末尾统一补，保留出边直线尾段
+            arcRounded.insert(arcRounded.end(), allPts.begin()+submitted, allPts.begin()+L+1);
+            arcRounded.insert(arcRounded.end(), arc.begin(), arc.end());
+            submitted = H;
+            i = H;
+            ++nRound;
+        }
+        arcRounded.insert(arcRounded.end(), allPts.begin()+submitted, allPts.end());
+        fprintf(stderr, "[拐角圆角] 半径基准=%.1fmm(系数%.2f×点距%.2f) · 弧步长=%.2fmm(系数%.2f×点距) · 圆角 %d 处 · 直线短跳过 %d · 净空跳过 %d · %zu → %zu 点\n",
+                R, params->cornerRoundFactor, pstep, arcStep, params->cornerArcStepFactor, nRound, nSkipShort, nSkipClear, N, arcRounded.size());
+        allPts.swap(arcRounded);
+    }
+
     if(tiltK > 0.0 && allPts.size() > 1){
         // 转角重采样和换面短接也可能产生长步。细分现有线段，不移动喷涂端点。
         std::vector<PlannedPoint> continuous;
@@ -13396,6 +13377,24 @@ static void spray_traj_core(
         if(nGunReject > 0)
             err += "。请检查点云中喷涂侧的遮挡及面吸收阈值。";
         res.error=_strdup(err.c_str()); return;
+    }
+    if(preferUpstream && allPts.size() > 1){
+        // 按实际开枪的首末线段定向，忽略预留的关枪点。整条路径一起反走，保留已规划的换面与空移。
+        const auto spraying = [](const PlannedPoint& a, const PlannedPoint& b){
+            return a.spray && b.spray && len(Vec3{b.x-a.x,b.y-a.y,b.z-a.z}) > 1e-6;
+        };
+        const auto first = std::adjacent_find(allPts.begin(), allPts.end(), spraying);
+        if(first != allPts.end()){
+            const auto last = std::adjacent_find(allPts.rbegin(), allPts.rend(), spraying);
+            const auto position = [](const PlannedPoint& p){ return Vec3{p.x,p.y,p.z}; };
+            const double span = dot(position(*first)-position(*last), conveyor);
+            const double forward = dot(norm(position(*(first+1))-position(*first)), conveyor);
+            const double backward = dot(norm(position(*(last+1))-position(*last)), conveyor);
+            const bool reverse = span < -1e-6 || (std::abs(span) <= 1e-6 && backward < forward - 1e-6);
+            if(reverse) std::reverse(allPts.begin(), allPts.end());
+            fprintf(stderr, "[conveyor] 沿件道投影：喷涂首点 − 末点 = %.2fmm%s\n",
+                    reverse ? -span : span, reverse ? "（整轨反走）" : "");
+        }
     }
     if(usedCandidateCheck){
         for(size_t k=0; k<allPts.size(); ++k){
@@ -13494,16 +13493,17 @@ static void spray_traj_core(
 // 全程只写 out，不产生按值返回的大结构体：调用方（P/Invoke 或栈上局部）
 // 只需要一块 289KB 的结果区，栈占用与改造前一致。
 static void run_with_retry(const double* xyz, int n, const SprayTrajParams* params,
-                           SprayTrajResult* out, Vec3 aim = {}, double tiltK = 0.0)
+                           SprayTrajResult* out, Vec3 aim = {}, double tiltK = 0.0, Vec3 conveyor = {},
+                           double minFaceArea = kDefaultMinFaceArea)
 {
     TrajectoryFailure failure;
     auto runAttempt = [&](){
-        spray_traj_core(xyz, n, params, out, failure, true, aim, tiltK);
+        spray_traj_core(xyz, n, params, out, failure, true, aim, tiltK, conveyor, minFaceArea);
         if(failure == TrajectoryFailure::CandidatePath){
             // 新候选加入后整条路径未通过，恢复原有验收流程，保住原来能喷的面。
             fprintf(stderr, "[gun] 新候选路径复核失败，按原有验收流程重新布行\n");
             spray_traj_free(out);
-            spray_traj_core(xyz, n, params, out, failure, false, aim, tiltK);
+            spray_traj_core(xyz, n, params, out, failure, false, aim, tiltK, conveyor, minFaceArea);
         }
     };
     runAttempt();
@@ -13521,7 +13521,7 @@ static void run_with_retry(const double* xyz, int n, const SprayTrajParams* para
             fprintf(stderr, "[重规划] 按 %.1fmm 行距重排盒面（原设定 %.1fmm）\n",
                     retry.scanRowSpacing, params->scanRowSpacing);
             spray_traj_free(out);
-            spray_traj_core(xyz, n, &retry, out, failure, true, aim, tiltK);
+            spray_traj_core(xyz, n, &retry, out, failure, true, aim, tiltK, conveyor, minFaceArea);
         }
     }
     // 自动体素档位可能将薄壳切成两层，退一档重试。保留用户显式设置的体素档位。
@@ -13601,16 +13601,44 @@ static Vec3 viewer_aim_from_base_pose(const double* bp, int mode, const double* 
     return bx >= 0 ? ax : neg(ax);
 }
 
-SPRAYTRAJ_API int spray_traj_plan_once(
+SPRAYTRAJ_API int spray_traj_plan_once_with_area(
     const double* xyz, int n, const SprayTrajParams* params,
-    const double* basePose16, int aimRefMode, double tiltK,
-    SprayTrajResult* out)
+    const double* basePose16, int aimRefMode, double tiltK, const double* conveyorDirBase,
+    double minFaceArea, SprayTrajResult* out)
 {
-    if (!xyz || !params || !out || n <= 0) return -1;
+    if (!out) return -1;
+    if (!xyz || !params || n <= 0) {
+        std::memset(out, 0, sizeof(*out));
+        out->error = _strdup("点云或规划参数无效");
+        return -1;
+    }
     if (!std::isfinite(tiltK) || tiltK < 0.0 || tiltK >= 90.0) {
         std::memset(out, 0, sizeof(*out));
         out->error = _strdup("规划倾角系数 K 须在 [0, 90) 内");
         return 1;
+    }
+    if(!std::isfinite(minFaceArea) || minFaceArea < 0.0){
+        std::memset(out, 0, sizeof(*out));
+        out->error = _strdup("最小面面积须为有限的非负数");
+        return 1;
+    }
+    Vec3 conveyor{};
+    if(conveyorDirBase){
+        const Vec3 d{conveyorDirBase[0], conveyorDirBase[1], conveyorDirBase[2]};
+        const double length = std::hypot(d.x, d.y, d.z);
+        if(basePose16 && std::isfinite(length) && length > 1e-9){
+            const Vec3 unit{d.x/length, d.y/length, d.z/length};
+            const double* b = basePose16;
+            conveyor = {dot({b[0],b[1],b[2]}, unit), dot({b[4],b[5],b[6]}, unit),
+                        dot({b[8],b[9],b[10]}, unit)};
+        }
+        const double cloudLength = len(conveyor);
+        if(!std::isfinite(cloudLength) || cloudLength < 1e-9){
+            std::memset(out, 0, sizeof(*out));
+            out->error = _strdup("下游起喷需要有效的件道方向与基座位姿");
+            return 1;
+        }
+        conveyor = norm(conveyor);
     }
     // 可喷侧恒定 = 相机系 −Z：清掉带外 SPRAYTRAJ_UP，杜绝基座系口径混入生成层。
     // 查看器从不设该变量；本接口把这条口径固化进 DLL，双方调用即完全一致。
@@ -13622,16 +13650,33 @@ SPRAYTRAJ_API int spray_traj_plan_once(
     Vec3 aim{};
     if (tiltK > 0.0 && basePose16)
         aim = viewer_aim_from_base_pose(basePose16, aimRefMode, xyz, n);
-    run_with_retry(xyz, n, params, out, aim, tiltK);
+    run_with_retry(xyz, n, params, out, aim, tiltK, conveyor, minFaceArea);
     return out->error ? 1 : 0;
+}
+
+SPRAYTRAJ_API int spray_traj_plan_once(
+    const double* xyz, int n, const SprayTrajParams* params,
+    const double* basePose16, int aimRefMode, double tiltK, SprayTrajResult* out)
+{
+    if (!xyz || !params || !out || n <= 0) return -1;
+    return spray_traj_plan_once_with_area(xyz, n, params, basePose16, aimRefMode, tiltK,
+                                         nullptr, kDefaultMinFaceArea, out);
 }
 
 SPRAYTRAJ_API SprayTrajResult spray_traj_plan_once_ret(
     const double* xyz, int n, const SprayTrajParams* params,
     const double* basePose16, int aimRefMode, double tiltK)
 {
+    return spray_traj_plan_once_conveyor_ret(xyz, n, params, basePose16, aimRefMode, tiltK, nullptr);
+}
+
+SPRAYTRAJ_API SprayTrajResult spray_traj_plan_once_conveyor_ret(
+    const double* xyz, int n, const SprayTrajParams* params,
+    const double* basePose16, int aimRefMode, double tiltK, const double* conveyorDirBase)
+{
     SprayTrajResult r;
-    spray_traj_plan_once(xyz, n, params, basePose16, aimRefMode, tiltK, &r);
+    spray_traj_plan_once_with_area(xyz, n, params, basePose16, aimRefMode, tiltK,
+                                  conveyorDirBase, kDefaultMinFaceArea, &r);
     return r;
 }
 

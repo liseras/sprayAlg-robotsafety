@@ -147,6 +147,8 @@ typedef struct SprayTrajParams {
     // 只加密、不改几何：新点用线性位置 + 球面姿态插值落在原线段上，拐角形状与喷幅覆盖不变。
     // 加密判据只看几何转角，与开枪/关枪无关；关枪空移段的急拐角同样加密。
     // 两个参数是**开关也是比例**：任一 <=0 → 整段后处理跳过，输出与引入前逐位一致（0=不改）。
+    // 与圆角（cornerRoundFactor）互斥：圆角 > 0 时整段跳过拐角加密（圆角会替换拐角处所有点，
+    // 加密点会被丢弃）；圆角 <= 0 时拐角加密照常生效，用于平顺尖角。
     //
     // cornerStepGain：拐角加密幅度，取值 (0, 0.85]。拐角处间距 = pointSpacing × (1 - gain × wAngle)。
     //   wAngle 按转角比例：>=90° 满额 1，20° 线性到 0，20° 以下不计。
@@ -156,6 +158,17 @@ typedef struct SprayTrajParams {
     //   的最小值平滑恢复到全局点距：越接近拐角越密、离开越远越疏。
     //   它决定"变化率"——值越小过渡越急、越大越缓。建议 1.5~3×点距（4mm 点距取 6~12mm）。
     double cornerFalloff;
+    // ---- 2026-12-19 现场需求：拐角圆弧化（真正把尖角磨圆，区别于"加密只加不减"）----
+    // cornerRoundFactor：圆角半径 = 该系数 × 全局点距 pointSpacing（无量纲，随点距等比缩放）。
+    //   <=0 → 整段跳过，输出与引入前逐位一致（0=不改）。典型 2（点距 10mm → 半径 20mm）。
+    //   半径受几何约束：切点长 T = R·tan(转角/2)，拐角两侧可用直线段都要 >= T 才圆得成，
+    //   放不下的拐角自动跳过（不硬来）。姿态球面插值，逐弦做枪体净空校验。
+    double cornerRoundFactor;
+    // cornerArcStepFactor：圆角弧采样步长系数（无量纲，随点距等比缩放）。
+    //   圆角弧上相邻点间距 = 该系数 × 全局点距 pointSpacing。<=0 按默认 0.5 处理。
+    //   只影响圆弧上的采样密度，不改圆角半径/几何。典型 0.5（点距 20mm → 弧上 10mm/点）；
+    //   每段圆弧至少 4 个点。原来写死的 1mm 上限（min(0.5×点距, 1.0)）已取消。
+    double cornerArcStepFactor;
 } SprayTrajParams;
 
 // 默认参数
@@ -331,6 +344,19 @@ SPRAYTRAJ_API int spray_traj_plan_once(
 SPRAYTRAJ_API SprayTrajResult spray_traj_plan_once_ret(
     const double* xyz, int n, const SprayTrajParams* params,
     const double* basePose16, int aimRefMode, double tiltK);
+
+// 同一规划流程，优先从下游端起喷。conveyorDirBase 指向传送带运动方向（基座系，三个分量）。
+// 启用时必须提供 basePose16；conveyorDirBase 为 NULL 时沿用普通规划。
+SPRAYTRAJ_API SprayTrajResult spray_traj_plan_once_conveyor_ret(
+    const double* xyz, int n, const SprayTrajParams* params,
+    const double* basePose16, int aimRefMode, double tiltK, const double* conveyorDirBase);
+
+// 和统一入口共用规划流程；minFaceArea 为碎面面积下限 (mm²)，0 不按面积过滤。
+// 原有入口采用 400mm²。conveyorDirBase 可为 NULL，out 由调用方提供。
+SPRAYTRAJ_API int spray_traj_plan_once_with_area(
+    const double* xyz, int n, const SprayTrajParams* params,
+    const double* basePose16, int aimRefMode, double tiltK, const double* conveyorDirBase,
+    double minFaceArea, SprayTrajResult* out);
 
 #ifdef __cplusplus
 }

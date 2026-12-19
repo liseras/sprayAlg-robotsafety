@@ -146,6 +146,8 @@ int main(int argc, char** argv){
     int planMode = 4;
     double planBasePose[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
     bool haveBasePose = false;
+    double conveyorDir[3] = {};
+    bool preferUpstream = false;
     for(int i=4;i+1<argc;++i){
         if(!strcmp(argv[i],"-planonce")){ usePlanOnce = true; planMode = atoi(argv[i+1]); }
         if(!strcmp(argv[i],"-basepose")){
@@ -161,6 +163,17 @@ int main(int argc, char** argv){
         if(!strcmp(argv[i],"-curve")) p.curvatureTol = atof(argv[i+1]);
         if(!strcmp(argv[i],"-fill"))  p.fillHoleSize = atof(argv[i+1]);
         if(!strcmp(argv[i],"-dir"))   p.scanDirMode  = atoi(argv[i+1]);
+        // -conveyor x,y,z：基座系传送带运动方向；未传 -basepose 时，基座与输入坐标对齐。
+        if(!strcmp(argv[i],"-conveyor")){
+            char extra;
+            if(std::sscanf(argv[i+1], "%lf,%lf,%lf %c",
+                           &conveyorDir[0], &conveyorDir[1], &conveyorDir[2], &extra) != 3){
+                fprintf(stderr, "-conveyor 需要三个以逗号分隔的分量\n");
+                return 1;
+            }
+            preferUpstream = true;
+            usePlanOnce = true;
+        }
         if(!strcmp(argv[i],"-row"))   p.scanRowSpacing = atof(argv[i+1]);
         if(!strcmp(argv[i],"-pt"))    p.pointSpacing   = atof(argv[i+1]);
         if(!strcmp(argv[i],"-so"))    p.standoff       = atof(argv[i+1]);
@@ -191,6 +204,10 @@ int main(int argc, char** argv){
         // -cfall <mm>：拐角影响半径，间距按余弦窗从拐角最小值平滑恢复。两者任一为0=不改。
         if(!strcmp(argv[i],"-cgain")) p.cornerStepGain = atof(argv[i+1]);
         if(!strcmp(argv[i],"-cfall")) p.cornerFalloff  = atof(argv[i+1]);
+        // -cround <系数>：拐角圆弧化，半径 = 系数×点距；<=0 关闭。真正把尖角磨成圆弧。
+        if(!strcmp(argv[i],"-cround")) p.cornerRoundFactor = atof(argv[i+1]);
+        // -cstep <系数>：圆角弧采样步长 = 系数×点距（无量纲）；<=0 退回旧硬编码口径。
+        if(!strcmp(argv[i],"-cstep")) p.cornerArcStepFactor = atof(argv[i+1]);
         // -flip 1：把上游所有定向结果强制取反。用于压力测试"方向过滤"这道硬闸——
         // 人为制造一片朝向全错的输入，硬闸必须把能救的翻回来、救不回来的拒喷，
         // 绝不能出现"从背面伸枪"的轨迹。
@@ -238,7 +255,8 @@ int main(int argc, char** argv){
     SprayTrajResult r;
     if(usePlanOnce){
         printf("[planonce] mode=%d basepose=%s\n", planMode, haveBasePose ? "给定" : "单位阵");
-        r = spray_traj_plan_once_ret(xyz.data(), n, &p, planBasePose, planMode, planTilt);
+        r = spray_traj_plan_once_conveyor_ret(xyz.data(), n, &p, planBasePose, planMode, planTilt,
+                                               preferUpstream ? conveyorDir : nullptr);
     } else {
         r = spray_traj_generate_tilted(xyz.data(), n, &p, aim, planTilt);
     }

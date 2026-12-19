@@ -382,6 +382,7 @@ namespace SprayTrajViewer
             if (o.TryGetValue("reach", out v)) ChkRequireReach.IsChecked = !(int.TryParse(v, out var rq) && rq == 0);
             // --station 1 --station-xi -300 --station-xmax 900 --station-margin 20 --station-dir 1,0,0
             // 站窗执行位规划：轨迹/安全层按站窗入口首点重规划，导出的位姿与关节即执行位。
+            if (o.TryGetValue("upstream", out v)) ChkConveyorUpstream.IsChecked = v != "0";
             if (o.TryGetValue("station", out v)) ChkStationWindow.IsChecked = v != "0";
             if (o.TryGetValue("station-xi", out v)) TxtStationXiMin.Text = v;
             if (o.TryGetValue("station-xmax", out v)) TxtStationXiMax.Text = v;
@@ -1316,11 +1317,11 @@ namespace SprayTrajViewer
         /// <summary>站窗沿 û 的单位方向（基座系）。返回 false 表示配置无效。</summary>
         bool TryStationDir(out double ux, out double uy, out double uz)
         {
-            ux = ParseDouble(TxtStationDirX?.Text, 1);
-            uy = ParseDouble(TxtStationDirY?.Text, 0);
-            uz = ParseDouble(TxtStationDirZ?.Text, 0);
+            ux = ParseDouble(TxtStationDirX.Text, double.NaN);
+            uy = ParseDouble(TxtStationDirY.Text, double.NaN);
+            uz = ParseDouble(TxtStationDirZ.Text, double.NaN);
             double n = Math.Sqrt(ux * ux + uy * uy + uz * uz);
-            if (n < 1e-9) return false;
+            if (!double.IsFinite(n) || n <= 1e-9) return false;
             ux /= n; uy /= n; uz /= n;
             return true;
         }
@@ -1347,7 +1348,7 @@ namespace SprayTrajViewer
             }
             if (!TryStationDir(out double ux, out double uy, out double uz))
             {
-                _stationShiftNote = "站窗 û 方向无效（三个分量不能全为 0）";
+                _stationShiftNote = "件道方向无效，请填写有效的 X、Y、Z 分量（三者不能全为 0）";
                 if (TxtStationInfo != null) TxtStationInfo.Text = _stationShiftNote;
                 return;
             }
@@ -1389,27 +1390,31 @@ namespace SprayTrajViewer
                     0, 0, 0, 1,
                 };
             }
-            var p0 = _lastTraj[0];
-            double bx = M[0] * p0.x + M[1] * p0.y + M[2] * p0.z + M[3];
-            double by = M[4] * p0.x + M[5] * p0.y + M[6] * p0.z + M[7];
-            double bz = M[8] * p0.x + M[9] * p0.y + M[10] * p0.z + M[11];
-            double xiFirst = bx * ux + by * uy + bz * uz;
+            double ax = M[0] * ux + M[4] * uy + M[8] * uz;
+            double ay = M[1] * ux + M[5] * uy + M[9] * uz;
+            double az = M[2] * ux + M[6] * uy + M[10] * uz;
+            double offset = M[3] * ux + M[7] * uy + M[11] * uz;
+            double Project(SprayTrajPoint p) => p.x * ax + p.y * ay + p.z * az + offset;
+            double xiFirst = Project(_lastTraj[0]);
 
             double delta = (xiMin + margin) - xiFirst;   // 站窗入口首点口径
             _stationShiftBase = new double[] { delta * ux, delta * uy, delta * uz };
             _stationShiftValid = true;
 
-            // 末端是否还在站窗内（日常提醒，不拦——真出窗由执行侧的随动门负责）
-            var pN = _lastTraj[^1];
-            double nx = M[0] * pN.x + M[1] * pN.y + M[2] * pN.z + M[3] + _stationShiftBase[0];
-            double ny = M[4] * pN.x + M[5] * pN.y + M[6] * pN.z + M[7] + _stationShiftBase[1];
-            double nz = M[8] * pN.x + M[9] * pN.y + M[10] * pN.z + M[11] + _stationShiftBase[2];
-            double xiLastShifted = nx * ux + ny * uy + nz * uz;
-            bool tailOut = xiLastShifted > xiMax - margin;
+            // 检查起喷时的静态投影范围；运行中工件随传送带移动。
+            double pathMin = xiMin + margin, pathMax = pathMin;
+            foreach (var point in _lastTraj)
+            {
+                double xi = Project(point) + delta;
+                pathMin = Math.Min(pathMin, xi);
+                pathMax = Math.Max(pathMax, xi);
+            }
+            bool pathOut = pathMin < xiMin + margin - 1e-6 || pathMax > xiMax - margin + 1e-6;
 
             _stationShiftNote = $"站窗入口首点：ξfirst={xiFirst:F1}mm → 目标 {xiMin + margin:F1}mm，" +
                                 $"平移 Δ={delta:F1}mm（基座系 {_stationShiftBase[0]:F1},{_stationShiftBase[1]:F1},{_stationShiftBase[2]:F1}）"
-                                + (tailOut ? $" ⚠ 末点 ξ={xiLastShifted:F1} 超窗 {xiMax - margin:F1}，部分段不在站窗内" : " ✓ 全段在窗内");
+                                + $"；起喷时静态范围 [{pathMin:F1}, {pathMax:F1}]mm"
+                                + (pathOut ? " ⚠ 超出站窗余量范围" : " ✓ 在站窗余量范围内");
             if (TxtStationInfo != null) TxtStationInfo.Text = _stationShiftNote;
             App.Log("STATION", null, _stationShiftNote);
         }
@@ -1764,7 +1769,27 @@ namespace SprayTrajViewer
                 ReportGenerationFailure("规划倾角系数 K 须大于等于 0、小于 90。");
                 return;
             }
-            double[]? basePose = planningTiltK > 0 ? BuildBasePose() : null;
+            double[]? conveyorDir = null;
+            double[]? basePose = null;
+            if (ChkConveyorUpstream.IsChecked == true)
+            {
+                if (!TryStationDir(out double ux, out double uy, out double uz))
+                {
+                    ReportGenerationFailure("请在「件道方向」填写传送带的实际运动方向（三个分量不能全为 0）。");
+                    return;
+                }
+                basePose = BuildBasePoseRaw();
+                if (basePose == null)
+                {
+                    ReportGenerationFailure("下游起喷需要明确的基座朝向，请启用手眼标定或指定基座位姿。");
+                    return;
+                }
+                conveyorDir = new[] { ux, uy, uz };
+            }
+            else if (planningTiltK > 0)
+            {
+                basePose = BuildBasePose();
+            }
             // 倾角基准轴统一由界面下拉 CmbTiltRef 决定（与安全评估同一个参数），
             // 不再在生成侧写死「朝基座 −Y」。下拉默认项 = 基座 −Y，与历史行为一致。
             string tiltRefDetail = "";
@@ -1857,12 +1882,13 @@ namespace SprayTrajViewer
             App.Log("GEN", null, $"平面规划倾角 {planningTiltInfo}");
             try
             {
-                // 统一规划入口：与 SprayVisionSimple 调同一个 DLL 函数。
-                // basePose + 基准模式 + 倾角一并传入，aim 由 DLL 内部派生（与 C# 显示用 aim 同源同规则），
-                // 可喷侧在 DLL 内固定为相机系 −Z。这样两边同一输入必得逐点一致的轨迹。
+                // 两个入口共用同一规划流程；件道方向在原生侧按基座旋转转到点云系。
                 int aimMode = Math.Clamp(CmbTiltRef.SelectedIndex, 0, 6);
-                res = Native.spray_traj_plan_once_ret(
-                    xyz, _cloud.Count, ref p, basePose ?? s_identityPose, aimMode, planningTiltK);
+                res = conveyorDir == null
+                    ? Native.spray_traj_plan_once_ret(
+                        xyz, _cloud.Count, ref p, basePose ?? s_identityPose, aimMode, planningTiltK)
+                    : Native.spray_traj_plan_once_conveyor_ret(
+                        xyz, _cloud.Count, ref p, basePose!, aimMode, planningTiltK, conveyorDir);
                 swGen.Stop();
                 App.Log("GEN", null, $"算法耗时 {swGen.ElapsedMilliseconds} ms（{_cloud.Count} 点）");
             }
@@ -1947,6 +1973,7 @@ namespace SprayTrajViewer
                 $"  行数：{res.rows}\n" +
                 rowReplan +
                 $"  平面规划倾角：{planningTiltInfo}\n" +
+                (conveyorDir == null ? "" : "  起喷顺序：下游优先\n") +
                 $"  轨迹点：{res.count}\n" +
                 $"  平面残差 RMS：{res.plane_rms:F3} mm\n" +
                 $"  主面法向：({res.normal_x:F3}, {res.normal_y:F3}, {res.normal_z:F3})\n" +
@@ -3642,6 +3669,18 @@ namespace SprayTrajViewer
                 _ = RunSafetyCheckAsync(true);
         }
 
+        void ConveyorOrder_Changed(object sender, RoutedEventArgs e)
+        {
+            if (!IsLoaded || _lastTraj.Count == 0) return;
+            InvalidateTrajectory("起喷顺序或件道方向已修改");
+            RecomputeStationShift();
+        }
+
+        void ConveyorDirection_Changed(object sender, RoutedEventArgs e)
+        {
+            if (ChkConveyorUpstream?.IsChecked == true) ConveyorOrder_Changed(sender, e);
+        }
+
         /// <summary>站窗参数变更：站窗平移量作废，已评估的关节/姿态是旧位置的，必须重算。</summary>
         void StationOption_Changed(object sender, RoutedEventArgs e)
         {
@@ -3681,6 +3720,7 @@ namespace SprayTrajViewer
             if (PanelBaseManual == null) return;
             PanelBaseManual.Visibility = CmbBaseMode.SelectedIndex == 1
                 ? Visibility.Visible : Visibility.Collapsed;
+            ConveyorDirection_Changed(sender, e);
         }
 
         void CmbUpDir_Changed(object sender, System.Windows.Controls.SelectionChangedEventArgs e)

@@ -336,6 +336,11 @@ namespace SprayTrajViewer
             [In] double[] basePose16, int aimRefMode, double tiltK);
 
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern SprayTrajResult spray_traj_plan_once_conveyor_ret(
+            [In] double[] xyz, int n, ref SprayTrajParams p,
+            [In] double[] basePose16, int aimRefMode, double tiltK, [In] double[] conveyorDirBase);
+
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         public static extern void spray_traj_free(ref SprayTrajResult res);
 
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
