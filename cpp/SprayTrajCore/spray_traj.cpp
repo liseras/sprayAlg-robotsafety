@@ -13265,6 +13265,8 @@ static void spray_traj_core(
     // 对策：拐角附近把点距按转角比例缩小，越接近拐角越密、离开后平滑恢复——点更密让机器人的
     // 前瞻/插补看到更多中间点，从而平顺过弯。全局 speed 保持不变（需求明确不能单独设拐角速度）。
     // 只加密、不改几何：新点用线性位置 + 球面姿态插值，严格落在原线段上，喷幅覆盖不受影响。
+    // 加密只看几何转角，不看开枪/关枪（spray）：关枪空移段的急拐角同样需要加密，
+    // 插点沿用原线段的枪状态（两端都开枪=喷点，否则为空移点）。
     // 两个参数任一 <=0 → 整段跳过，输出与引入前逐位一致（配置 0 = 不改）。
     //   gain：拐角最小间距 = pointSpacing × (1 - gain × 角度权重)，权重 20°→0、90°及以上→1。
     //   falloff：沿轨迹前后各延伸这么长的弧长做余弦过渡，决定"变化率"（越小过渡越急）。
@@ -13281,12 +13283,11 @@ static void spray_traj_core(
         std::vector<double> s(N, 0.0);
         for(size_t i=1;i<N;++i) s[i]=s[i-1]+len(P(i)-P(i-1));
 
-        // f[i]：该点目标间距系数（1=不改，越小越密）。只认喷涂段内部的转角——
-        // 空移段的折点是避障路径，不能动，否则改变净空/穿面结论。
+        // f[i]：该点目标间距系数（1=不改，越小越密）。**只看几何转角**，
+        // 与开枪/关枪（spray 标志）无关——空移段急拐角同样会甩动，必须同样加密。
         std::vector<double> f(N, 1.0);
         int nCorner = 0;
         for(size_t i=1;i+1<N;++i){
-            if(!allPts[i-1].spray || !allPts[i].spray || !allPts[i+1].spray) continue;
             const Vec3 u = norm(P(i)-P(i-1)), v = norm(P(i+1)-P(i));
             const double turnDeg = std::acos(std::clamp(dot(u,v), -1.0, 1.0))/D2R;
             if(turnDeg < MIN_TURN_DEG) continue;
@@ -13312,19 +13313,22 @@ static void spray_traj_core(
                 dense.push_back(a);
                 const double L = s[i+1]-s[i];
                 const double fseg = std::min(f[i], f[i+1]);
-                if(!(a.spray && b.spray) || fseg >= 0.999999 || L < 1e-6) continue;
+                if(fseg >= 0.999999 || L < 1e-6) continue;
                 const double target = pstep * fseg;
                 int m = (int)std::ceil(L/target - 1e-9);
                 if(m<1) m=1;
                 if(m>256) m=256;
+                if(m <= 1) continue;
                 const Vec3 ga=A(i), gb=A(i+1);
-                const int kd = std::max(a.kind, b.kind);
+                // 插点保持原段的枪状态语义：两端都开枪才是喷点，否则为空移点。
+                const int  spraySeg = (a.spray && b.spray) ? 1 : 0;
+                const int  kd = spraySeg ? std::max(a.kind, b.kind) : 0;
                 for(int t=1;t<m;++t){
                     const double q=(double)t/(double)m;
                     const Vec3 pos = P(i) + (P(i+1)-P(i))*q;
                     const Vec3 ax  = slerpU(ga, gb, q);
                     dense.push_back({pos.x,pos.y,pos.z, ax.x,ax.y,ax.z,
-                                     a.speed, 1, kd, sharedFace(a,b)});
+                                     a.speed, spraySeg, kd, sharedFace(a,b)});
                 }
             }
             dense.push_back(allPts[N-1]);
