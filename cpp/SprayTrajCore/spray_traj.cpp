@@ -13143,10 +13143,14 @@ static void spray_traj_core(
                                       : segClearGe(a, b, clearance) && !segCrossFace(a, b);
         };
 
-        // 先圆滑换面短接与喷涂行的锐角。只沿接头两侧的直线回退，保留工艺边界和两侧切线。
+        // 折角圆滑只看几何：同 spray/speed 的连续轨迹上，行进方向偏转超过阈值、两侧直线退让
+        // 长度够、Bezier 净空复核可过，就削角。kind / 面 标签只用于查看器配色，不再作为判据
+        // （原实现只削 kind 边界，换面短接点与行点同 kind 时 90° 折角整段漏掉）。
         std::vector<PlannedPoint> rounded;
         rounded.reserve(allPts.size());
         const double blendReach = std::min(4.0*pstep, 0.16*params->standoff);
+        const double minBlendLeg = std::min(1.5*pstep, 0.5*blendReach);  // 两侧可用直线太短则不削
+        const double minTurnCos = std::cos(20.0*deg);   // 偏转角 >= 20° 才视为折角
         size_t lastBlendEnd = 0;
         int blends = 0;
         for(size_t i=0; i<allPts.size(); ++i){
@@ -13155,12 +13159,12 @@ static void spray_traj_core(
             if(i == 0 || i+1 == allPts.size() || !p.spray) continue;
             const auto& prev = allPts[i-1];
             const auto& next = allPts[i+1];
-            if((prev.kind == p.kind && p.kind == next.kind) ||
-               !sameProcess(prev, p) || !sameProcess(p, next)) continue;
+            if(!sameProcess(prev, p) || !sameProcess(p, next)) continue;
             const Vec3 corner = positionOf(p);
             const Vec3 incoming = norm(corner-positionOf(prev));
             const Vec3 outgoing = norm(positionOf(next)-corner);
-            if(dot(incoming, outgoing) >= 0.0) continue;
+            const double cosTurn = dot(incoming, outgoing);
+            if(cosTurn >= minTurnCos) continue;
             auto onLeg = [&](size_t j, const Vec3& direction){
                 const Vec3 delta = positionOf(allPts[j])-corner;
                 return sameProcess(p, allPts[j]) && len(delta) <= blendReach+1e-8 &&
@@ -13170,9 +13174,9 @@ static void spray_traj_core(
             while(left > lastBlendEnd && onLeg(left-1, incoming*(-1.0))) --left;
             while(right+1 < allPts.size() && onLeg(right+1, outgoing)) ++right;
             const Vec3 start = positionOf(allPts[left]), end = positionOf(allPts[right]);
-            if(std::min(len(start-corner), len(end-corner)) < 1.5*pstep) continue;
-            const int samples = std::max(4, (int)std::ceil((len(start-corner)+len(end-corner)) /
-                                                           std::min(0.5*pstep, 1.0)));
+            const double dl = len(start-corner), dr = len(end-corner);
+            if(std::min(dl, dr) < minBlendLeg) continue;
+            const int samples = std::max(4, (int)std::ceil((dl+dr) / std::min(0.5*pstep, 1.0)));
             std::vector<PlannedPoint> blend{allPts[left]};
             for(int j=1; j<=samples; ++j){
                 const double t = (double)j/samples, u = 1.0-t;
