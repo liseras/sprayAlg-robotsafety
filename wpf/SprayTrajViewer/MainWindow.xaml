@@ -189,6 +189,24 @@
                                                        ToolTip="从拐角沿轨迹前后各延伸这么长的弧长，点距按余弦窗从拐角最小值平滑恢复到全局点距（越近越密、越远越疏）。&#x0a;决定变化率：越小过渡越急、越大越缓。建议 1.5~3×点距（点距4mm 取 6~12）。&#x0a;0 = 关闭。两个参数任一为 0 都不改点距。"/>
                                             <TextBox x:Name="TxtCornerFalloff" Text="0" Padding="4"/>
                                         </DockPanel>
+                                        <DockPanel Margin="0,2">
+                                            <TextBlock Text="圆角半径系数" Width="150" VerticalAlignment="Center"
+                                                       ToolTip="拐角圆弧化半径 = 系数×点距；0 = 关闭（旧行为，不圆角）。&#x0a;圆角系数与 gain/falloff 同时 &gt;0 时显式启用 WB-001 的余弦包络平滑重采样（按最终点序列评估抖动）。"/>
+                                            <TextBox x:Name="TxtCornerRound" Text="0" Padding="4"/>
+                                        </DockPanel>
+                                        <DockPanel Margin="0,2">
+                                            <TextBlock Text="圆角弧步长系数" Width="150" VerticalAlignment="Center"
+                                                       ToolTip="仅在未启用 gain/falloff 包络时生效：圆弧采样步长 = 系数×点距（默认 0.5）。&#x0a;gain/falloff 都 &gt;0 时弧上点距由余弦包络决定，本系数不参与。"/>
+                                            <TextBox x:Name="TxtCornerArc" Text="0.5" Padding="4"/>
+                                        </DockPanel>
+                                        <DockPanel Margin="0,2">
+                                            <TextBlock Text="回放周期 T (ms)" Width="150" VerticalAlignment="Center"
+                                                       ToolTip="固定周期槽回放指令周期，用于生成后的抖动评估（spray_jitter_eval_v1）。"/>
+                                            <TextBox x:Name="TxtJitterPeriod" Text="60" Padding="4"/>
+                                        </DockPanel>
+                                        <CheckBox x:Name="ChkEnableJitter" Content="生成后评估抖动（最终点序列）"
+                                                  Margin="0,4,0,0" VerticalContentAlignment="Center" IsChecked="True"
+                                                  ToolTip="生成轨迹后调用 spray_jitter_eval_v1 对最终点序列评估：输出最差 p99/RMS、推荐周期、整体可行性与未验证原因。"/>
                                     </StackPanel>
                                 </Border>
                                 <DockPanel Margin="0,4">

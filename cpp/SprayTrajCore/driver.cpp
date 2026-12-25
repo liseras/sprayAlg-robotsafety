@@ -148,8 +148,12 @@ int main(int argc, char** argv){
     bool haveBasePose = false;
     double conveyorDir[3] = {};
     bool preferUpstream = false;
+    int geometryMode = 0;   // -geom 0=原基线(默认) 1=新几何
+    int tailMode = 0;       // -tail 0=关闭(默认) 1=尾部渐变减速（单次调用选项）
     for(int i=4;i+1<argc;++i){
         if(!strcmp(argv[i],"-planonce")){ usePlanOnce = true; planMode = atoi(argv[i+1]); }
+        if(!strcmp(argv[i],"-geom")) geometryMode = atoi(argv[i+1]);
+        if(!strcmp(argv[i],"-tail")) tailMode = atoi(argv[i+1]);
         if(!strcmp(argv[i],"-basepose")){
             double v[16];
             if(std::sscanf(argv[i+1], "%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf,%lf",
@@ -234,6 +238,18 @@ int main(int argc, char** argv){
             }
         }
     }
+    if(geometryMode != 0 && geometryMode != 1){
+        fprintf(stderr, "-geom 只支持 0(原基线) 或 1(新几何)\n");
+        return 1;
+    }
+    if(tailMode != 0 && tailMode != 1){
+        fprintf(stderr, "-tail 只支持 0(关闭) 或 1(启用尾部渐变减速)\n");
+        return 1;
+    }
+    if(tailMode == 1 && geometryMode != 1){
+        fprintf(stderr, "-tail 1 仅支持 -geom 1（新几何）\n");
+        return 1;
+    }
     printf("参数: flatnessTol=%.1f minFaceWidth=%.1f curvatureTol=%.1f fillHoleSize=%.1f scanDirMode=%d row=%.1f pt=%.1f so=%.1f sp=%.1f gc=%.1f ee=%.1f ea=%.1f st=%.1f lift=(%.2f,%.2f,%.2f)\n",
         p.flatnessTol, p.minFaceWidth, p.curvatureTol, p.fillHoleSize, p.scanDirMode,
         p.scanRowSpacing, p.pointSpacing, p.standoff, p.speed, p.gunClear, p.edgeExtend, p.edgeExtendAcross, p.shellThick,
@@ -255,9 +271,17 @@ int main(int argc, char** argv){
     SprayTrajResult r;
     if(usePlanOnce){
         printf("[planonce] mode=%d basepose=%s\n", planMode, haveBasePose ? "给定" : "单位阵");
-        r = spray_traj_plan_once_conveyor_ret(xyz.data(), n, &p, planBasePose, planMode, planTilt,
-                                               preferUpstream ? conveyorDir : nullptr);
+        printf("[geom] mode=%d%s\n", geometryMode,
+               geometryMode == 1 ? " (新几何；原生阶段输出，尚未经过主程序安全修正/站窗复核)" : " (原基线)");
+        printf("[tail] mode=%d%s\n", tailMode,
+               tailMode == 1 ? " (尾部渐变减速；单次调用选项，旧入口默认关)" : " (关闭)");
+        spray_traj_plan_once_with_area_flags_v1(
+            xyz.data(), n, &p, planBasePose, planMode, planTilt,
+            preferUpstream ? conveyorDir : nullptr, 400.0, geometryMode,
+            tailMode == 1 ? SPRAYTRAJ_OPT_TAIL_DECEL : 0, &r);
     } else {
+        printf("[geom] mode=%d%s\n", geometryMode,
+               geometryMode == 1 ? " (新几何；原生阶段输出，尚未经过主程序安全修正/站窗复核)" : " (原基线)");
         r = spray_traj_generate_tilted(xyz.data(), n, &p, aim, planTilt);
     }
     if(r.error){ printf("失败: %s\n", r.error); spray_traj_free(&r); return 1; }

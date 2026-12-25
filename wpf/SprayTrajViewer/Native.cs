@@ -56,6 +56,13 @@ namespace SprayTrajViewer
         // 两者任一 <=0 = 不改点距（旧行为）。建议 0.7 / 8（点距 4mm 时）。
         public double cornerStepGain;
         public double cornerFalloff;
+        // 圆角半径系数 / 圆角弧步长系数：与 C++ SprayTrajParams 末尾两个字段对齐。
+        // 2026-12-21 回归发现：C++ 头文件（含 daac09c 的圆角改动）已经是 224 字节，
+        // 这里一直停在 208 —— 用 ref 把 208 字节喂给按 224 字节读的 C++ 侧，
+        // 末尾读越界，面板件 CLI 生成直接 Stack overflow。C++ 默认 0.0/0.5，
+        // 不显式赋值即可保持"圆角关闭"的旧行为。
+        public double cornerRoundFactor;
+        public double cornerArcStepFactor;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -311,6 +318,102 @@ namespace SprayTrajViewer
         public IntPtr error;         // const char*
     }
 
+    // ---------------------------------------------------------------- 抖动评估（WB-001）
+    // jitter_eval.h 的 C ABI 镜像（SPRAY_JITTER_ABI_VERSION = 1）。
+    // 旧结构体 SprayTrajParams/Point/Result 布局不变；本组为版本化扩展入口。
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SprayJitterEvalParams
+    {
+        public double cmdPeriodMs;          // 指令周期 T (ms)
+        public double pointSpacingMm;       // 直段点距 d (mm)
+        public double gain;                 // 加密深度 e (0..0.85)
+        public double falloffMm;            // 过渡长度 f (mm)
+        public double roundFactor;          // 圆角半径系数
+        public double p99Target;            // 工程目标，默认 80
+        public double p99Accept;            // 验收线，默认 90
+        public double maxPeriodMs;          // 模型适用周期上限，默认 130
+        public double minCornerSpacingMm;   // 拐角点距下限，默认 2.5
+        public double periodStepMs;         // 周期步长，默认 1.0
+        public double axisStepDeg;          // 姿态突变阈值，默认 3.0
+        public double attitudeTotalDeg;     // 窗口累计姿态转角阈值，默认 60
+        public double sharpTurnDeg;         // 尖角阈值，默认 30
+        public double envelopeTolFrac;      // 包络偏差容差（|seg-expected|/d），默认 0.15
+        public int    version;              // = 1
+        public int    flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SprayJitterCorner
+    {
+        public double centerArcMm;
+        public double totalTurnDeg;
+        public double angleWeight;
+        public double radiusNominalMm;
+        public double radiusEffectiveMm;
+        public double gainEffective;
+        public double falloffInputMm;
+        public double falloffEffectiveMm;
+        public double falloffRmsMm;
+        public double straightSpacingMm;
+        public double minSpacingMm;
+        public double actualGain;
+        public double vMmPerS;
+        public double x1;
+        public double x2;
+        public double p99;
+        public double rms;
+        public double requiredPeriodMs;
+        public double recommendedPeriodMs;
+        public double recommendedP99;
+        public double recommendedRms;
+        public double speedCostRatio;
+        public double axisTurnDeg;
+        public double maxAxisStepDeg;
+        public int    index;
+        public int    firstPoint;
+        public int    lastPoint;
+        public int    centerPoint;
+        public int    worstPoint;
+        public int    overlap;
+        public int    status;
+        public int    reasons;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SprayJitterReport
+    {
+        public IntPtr corners;              // SprayJitterCorner*，由 spray_jitter_free_report 释放
+        public double cmdPeriodMs;
+        public double recommendedPeriodMs;
+        public double worstP99;
+        public double worstRms;
+        public double worstX1;
+        public double worstX2;
+        public double worstCenterArcMm;
+        public double straightSpacingMm;
+        public double measuredStraightSpacingMm;
+        public double minSpacingMm;
+        public double totalLengthMm;
+        public double totalTimeMs;
+        public double spanTimeMs;
+        public double recommendedTotalTimeMs;
+        public double speedCostRatio;
+        public double maxEnvelopeDeviation;
+        public double conflictArcMm;
+        public int    version;
+        public int    cornerCount;
+        public int    worstCorner;
+        public int    worstCenterPoint;
+        public int    modelStatus;
+        public int    feasibility;
+        public int    conflictCorner;
+        public int    pointCount;
+        public int    unverifiedCount;
+        public int    overlapCount;
+        public int    flags;
+    }
+
     public static class Native
     {
         const string Dll = "SprayTraj.dll";
@@ -414,5 +517,28 @@ namespace SprayTrajViewer
 
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         public static extern IntPtr robot_safety_rule_name(uint bit);
+
+        // ---------------------------------------------------------------- 抖动评估（WB-001）
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int spray_jitter_abi_version();
+
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void spray_jitter_abi_sizes(out int evalParamsSize, out int cornerSize, out int reportSize);
+
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void spray_jitter_default_eval_params(ref SprayJitterEvalParams p);
+
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int spray_jitter_eval_v1(
+            IntPtr pts, int n, ref SprayJitterEvalParams ep, out SprayJitterReport report);
+
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void spray_jitter_free_report(ref SprayJitterReport r);
+
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern IntPtr spray_jitter_status_text(int status);
+
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern IntPtr spray_jitter_reason_text(int reasonBit);
     }
 }

@@ -8,7 +8,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # robot_safety.cpp：机器人可执行性校验（倾角规划 + 枪体/连杆碰撞 + IK 可达）。
 # 它与 spray_traj.cpp 各自独立：spray_traj 保证「喷得对不对」，robot_safety 保证
 # 「机器人能不能安全执行」。两者编进同一个 DLL，下游按需调用，互不污染。
-add_library(SprayTraj SHARED spray_traj.cpp robot_safety.cpp spray_export.cpp stamp.cpp)
+add_library(SprayTraj SHARED spray_traj.cpp robot_safety.cpp spray_export.cpp jitter_eval.cpp stamp.cpp)
 target_include_directories(SprayTraj PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(SprayTraj PRIVATE SPRAYTRAJ_EXPORTS)
 if(MSVC)
@@ -51,4 +51,22 @@ if(MSVC)
     target_compile_options(g9_kinematics_check PRIVATE /utf-8)
 endif()
 set_target_properties(g9_kinematics_check PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+# WB-001 离线回归（锁定公式三组回归 + 包络/边界用例）与计算报告工具。
+# 两者都链接 SprayTraj.lib，验证的是实际导出的 DLL 入口。
+add_executable(spray_jitter_tests jitter_tests.cpp)
+target_link_libraries(spray_jitter_tests PRIVATE SprayTraj)
+if(MSVC)
+    target_compile_options(spray_jitter_tests PRIVATE /utf-8)
+endif()
+set_target_properties(spray_jitter_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+
+add_executable(spray_jitter_report jitter_report.cpp)
+target_link_libraries(spray_jitter_report PRIVATE SprayTraj)
+if(MSVC)
+    target_compile_options(spray_jitter_report PRIVATE /utf-8)
+endif()
+set_target_properties(spray_jitter_report PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)

@@ -84,6 +84,10 @@ namespace SprayTrajViewer
         // 自动导出目录的解析结果：点云目录不可写（安全软件拦桌面、只读盘）时回退到程序目录，
         // 解析一次就缓存，避免每次生成都写探测文件；换点云时清空。
         private string? _exportDirResolved;
+        // 命令行 --out-dir：本次启动的导出目录覆盖（不写 UiState，不污染交互会话设置）。
+        private string? _exportDirCli;
+        // 命令行 --jitter-csv <prefix>：把 viewer 调 spray_jitter_eval_v1 得到的报告落盘。
+        private string? _jitterCsvPrefix;
         // 命令行 --tiltk：倾角系数（δ=90° 侧壁时给多少度）。NaN = 用库默认（60）。
         private double _tiltCoefDeg = double.NaN;
         // 上一次评估**实际用上**的倾角系数与上限。写进 plan.json 的 Meta 里：
@@ -118,6 +122,20 @@ namespace SprayTrajViewer
                     $"safety@{Marshal.OffsetOf<RobotSafetyParams>(nameof(RobotSafetyParams.safety))} " +
                     $"hardClearance@{Marshal.OffsetOf<RobotSafetyParams>(nameof(RobotSafetyParams.hardClearance))} " +
                     $"tiltRefMode@{Marshal.OffsetOf<RobotSafetyParams>(nameof(RobotSafetyParams.tiltRefMode))}");
+                // WB-001 抖动评估 ABI 核对（旧 DLL 无此入口时跳过）
+                try
+                {
+                    int jv = Native.spray_jitter_abi_version();
+                    Native.spray_jitter_abi_sizes(out int jep, out int jco, out int jre);
+                    App.Log("ABI", null,
+                        $"jitterVersion={jv} EvalParams={jep}/{Marshal.SizeOf<SprayJitterEvalParams>()} " +
+                        $"Corner={jco}/{Marshal.SizeOf<SprayJitterCorner>()} " +
+                        $"Report={jre}/{Marshal.SizeOf<SprayJitterReport>()}");
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    App.Log("ABI", null, "jitter ABI 不可用（旧 DLL）");
+                }
             }
             catch (Exception ex) { App.Log("ABI/FAIL", ex); }
             Loaded += (_, _) =>
@@ -362,6 +380,15 @@ namespace SprayTrajViewer
             if (o.TryGetValue("speed", out v)) TxtSpeed.Text = v;
             if (o.TryGetValue("turn", out v)) TxtTurnFactor.Text = v;
             if (o.TryGetValue("corner", out v)) TxtCornerWindow.Text = v;
+            // WB-001 显式启用：圆角 + 余弦包络平滑重采样；旧配置（全 0）保持旧行为。
+            if (o.TryGetValue("corner-gain", out v)) TxtCornerGain.Text = v;
+            if (o.TryGetValue("corner-falloff", out v)) TxtCornerFalloff.Text = v;
+            if (o.TryGetValue("corner-round", out v)) TxtCornerRound.Text = v;
+            if (o.TryGetValue("corner-arc", out v)) TxtCornerArc.Text = v;
+            if (o.TryGetValue("jitter", out v)) ChkEnableJitter.IsChecked = v != "0";
+            if (o.TryGetValue("jitter-period", out v)) TxtJitterPeriod.Text = v;
+            if (o.TryGetValue("jitter-csv", out v)) _jitterCsvPrefix = v;
+            if (o.TryGetValue("out-dir", out v)) { _exportDirCli = v; _exportDirResolved = null; }
             if (o.TryGetValue("motion-timing", out v)) ChkMotionTiming.IsChecked = v != "0";
             if (o.TryGetValue("straight-speed", out v)) TxtMotionStraight.Text = v;
             if (o.TryGetValue("turn-speed", out v)) TxtMotionTurn.Text = v;
@@ -625,6 +652,11 @@ namespace SprayTrajViewer
                             }
                         };
                         timer.Start();
+                    }
+                    else if (o.ContainsKey("exit"))
+                    {
+                        App.Log("CLI", null, "auto 完成，退出");
+                        Application.Current.Shutdown(0);
                     }
                 }), System.Windows.Threading.DispatcherPriority.Background);
             }
@@ -1329,28 +1361,38 @@ namespace SprayTrajViewer
         /// <summary>
         /// 计算站窗平移量（基座系）。必须在安全评估前调用；结果写进 _stationShiftBase / _stationShiftValid。
         /// <para>几何口径：轨迹首点在基座系的投影 ξfirst，平移后要落在 ξmin+余量（站窗入口首点）。</para>
+        /// <para>返回值：本次平移量相对上一次是否变化。变了就要把视图里**所有**几何
+        /// （点云/面片/轨迹/修正层）一起重画 —— 它们都经 DispP() 取同一个阵，
+        /// 只重画轨迹会让点云留在出云位置，两者错开一整个站窗位移，没法对比。</para>
         /// </summary>
-        void RecomputeStationShift()
+        bool RecomputeStationShift()
         {
+            bool wasValid = _stationShiftValid;
+            double[] prev = (double[])_stationShiftBase.Clone();
+            bool changed() => wasValid != _stationShiftValid
+                              || Math.Abs(prev[0] - _stationShiftBase[0]) > 1e-6
+                              || Math.Abs(prev[1] - _stationShiftBase[1]) > 1e-6
+                              || Math.Abs(prev[2] - _stationShiftBase[2]) > 1e-6;
+
             _stationShiftBase = new double[3];
             _stationShiftValid = false;
             if (ChkStationWindow?.IsChecked != true)
             {
                 _stationShiftNote = "站窗未启用：按出云位置规划";
                 if (TxtStationInfo != null) TxtStationInfo.Text = _stationShiftNote;
-                return;
+                return changed();
             }
             if (_lastTraj.Count == 0)
             {
                 _stationShiftNote = "站窗已勾选，但还没有轨迹——先生成轨迹";
                 if (TxtStationInfo != null) TxtStationInfo.Text = _stationShiftNote;
-                return;
+                return changed();
             }
             if (!TryStationDir(out double ux, out double uy, out double uz))
             {
                 _stationShiftNote = "件道方向无效，请填写有效的 X、Y、Z 分量（三者不能全为 0）";
                 if (TxtStationInfo != null) TxtStationInfo.Text = _stationShiftNote;
-                return;
+                return changed();
             }
 
             double xiMin = ParseDouble(TxtStationXiMin?.Text, double.NaN);
@@ -1360,7 +1402,7 @@ namespace SprayTrajViewer
             {
                 _stationShiftNote = "站窗 ξmin/ξmax 无效（需 ξmax > ξmin）";
                 if (TxtStationInfo != null) TxtStationInfo.Text = _stationShiftNote;
-                return;
+                return changed();
             }
 
             // 基座是否明确：站窗是基座系概念，自动假设模式下核心库自己猜基座，叠加站窗位移没有意义。
@@ -1369,7 +1411,7 @@ namespace SprayTrajViewer
             {
                 _stationShiftNote = "站窗需先确定基座：请启用手眼标定，或选「手动输入」/「点云已在基座系」";
                 if (TxtStationInfo != null) TxtStationInfo.Text = _stationShiftNote;
-                return;
+                return changed();
             }
 
             // 首点当前基座系坐标 = M_export · p_cam。直接读 _handEyeExportPose（未叠加站窗），
@@ -1417,6 +1459,33 @@ namespace SprayTrajViewer
                                 + (pathOut ? " ⚠ 超出站窗余量范围" : " ✓ 在站窗余量范围内");
             if (TxtStationInfo != null) TxtStationInfo.Text = _stationShiftNote;
             App.Log("STATION", null, _stationShiftNote);
+            return changed();
+        }
+
+        /// <summary>
+        /// 站窗平移量变了之后，把视图里所有几何**一起**搬到执行位重画。
+        ///
+        /// 为什么需要这一步：DispP()/DispPlane() 是在渲染那一刻取 DisplayPose() 的，
+        /// 已经烘进 Visual3D 的 Point3D 不会自己跟着矩阵走。站窗参数一改，
+        /// 若只重画轨迹（或根本不重画），点云还停在出云位置 —— 轨迹与工件错开
+        /// 几百毫米，用户没法判断"轨迹是不是贴在工件上"。
+        /// 所以点云、重建面、算法轨迹、修正轨迹/风险点全部按新阵重来一遍，
+        /// 最后统一取一次景（保留当前视角方向，不让画面跳）。
+        /// </summary>
+        void RefreshStationDisplay()
+        {
+            if (Viewport == null) return;   // XAML 解析阶段可能还没建好
+            if (_cloud.Count > 0) RenderCloud(refitView: false);
+            if (_planes.Count > 0) RenderPlane();
+            if (_lastTraj.Count > 1) RenderTrajectory(_lastTraj, refitView: false);
+            RenderFacePreview();
+            if (_safetyPts.Length > 0) RenderSafetyOverlay(_safetyPts);
+
+            InvalidateSceneBounds();
+            FitSceneView(keepDirection: true);
+            RenderAxes();
+            ApplyAxisVisibility();
+            App.Log("STATION", null, "视图已同步：点云/面片/轨迹/修正层全部按站窗执行位重画");
         }
 
         /// <summary>把已算出的站窗平移叠加到"导出用"矩阵：exportPose 的平移列直接加 shift。</summary>
@@ -1706,7 +1775,7 @@ namespace SprayTrajViewer
             App.Log("INVALIDATE", null, reason + " → 已清除旧轨迹与评估结果");
         }
 
-        void RenderCloud()
+        void RenderCloud(bool refitView = true)
         {
             if (_cloud.Count == 0) return;
             // 移除旧点云（保留轨迹、平面）
@@ -1745,7 +1814,9 @@ namespace SprayTrajViewer
             // 拿不到 Bounds —— 场景里唯一被它看见的是 600×600 网格线，
             // 取景自然对不上点云，加载完经常一片空白。改成按真实几何取景。
             InvalidateSceneBounds();
-            FitSceneView(keepDirection: false);
+            // 站窗平移量变化时由 RefreshStationDisplay() 统一取景（此时 keepDirection:true，
+            // 视角不跳）；只有"换了点云/换了坐标系"才在这里切回等轴方向。
+            if (refitView) FitSceneView(keepDirection: false);
             // 坐标轴要在 ZoomExtents **之后**画：轴本身伸出工件包围盒 22%，
             // 若先加进去，ZoomExtents 会把轴也算进范围，画面被无谓地拉远一圈。
             RenderAxes();
@@ -1836,6 +1907,10 @@ namespace SprayTrajViewer
                 // 两者任一 <=0 = 不改点距（旧行为）。建议 0.7 / 8（点距 4mm 时）。
                 cornerStepGain = ParseDouble(TxtCornerGain.Text, 0),
                 cornerFalloff  = ParseDouble(TxtCornerFalloff.Text, 0),
+                // WB-001：圆角 + gain/falloff 同时 >0 才显式启用余弦包络平滑重采样；
+                // 旧配置（圆角 0）按原模式加载，输出与引入前逐位一致。
+                cornerRoundFactor  = ParseDouble(TxtCornerRound.Text, 0),
+                cornerArcStepFactor = ParseDouble(TxtCornerArc.Text, 0.5),
             };
 
             // ---------- 步骤 2：填"空移让开方向" ----------
@@ -1872,7 +1947,7 @@ namespace SprayTrajViewer
                 xyz[i * 3 + 2] = _cloud[i].z;
             }
 
-            SprayTrajResult res;
+            SprayTrajResult res = default;   // 在子线程 lambda 里赋值，先给确定初值满足明确赋值分析
             var swGen = System.Diagnostics.Stopwatch.StartNew();
             // 可喷侧方向不需要选：相机系里 +Z 是光轴、指向景物，相机只看得到朝向自己那一面
             // （n_z < 0），枪又和相机同在一个腕上，所以可喷侧恒定是 −Z。核心库默认就按这个
@@ -1884,11 +1959,26 @@ namespace SprayTrajViewer
             {
                 // 两个入口共用同一规划流程；件道方向在原生侧按基座旋转转到点云系。
                 int aimMode = Math.Clamp(CmbTiltRef.SelectedIndex, 0, 6);
-                res = conveyorDir == null
-                    ? Native.spray_traj_plan_once_ret(
-                        xyz, _cloud.Count, ref p, basePose ?? s_identityPose, aimMode, planningTiltK)
-                    : Native.spray_traj_plan_once_conveyor_ret(
-                        xyz, _cloud.Count, ref p, basePose!, aimMode, planningTiltK, conveyorDir);
+                // 这两个入口按值返回 SprayTrajResult（Result≈298KB：16 个面槽各 18KB）。
+                // P/Invoke 把它铺在调用线程栈上，CLI/Dispatcher 路径的栈余量不够时直接
+                // Stack overflow（2026-12-21 回归实测）。放到 16MB 栈的专用线程里跑，
+                // 算法本身不动；Join 同步等待，后续代码拿到的仍是同一份 res。
+                Exception? planError = null;
+                var worker = new Thread(() =>
+                {
+                    try
+                    {
+                        res = conveyorDir == null
+                            ? Native.spray_traj_plan_once_ret(
+                                xyz, _cloud.Count, ref p, basePose ?? s_identityPose, aimMode, planningTiltK)
+                            : Native.spray_traj_plan_once_conveyor_ret(
+                                xyz, _cloud.Count, ref p, basePose!, aimMode, planningTiltK, conveyorDir);
+                    }
+                    catch (Exception ex) { planError = ex; }
+                }, 16 * 1024 * 1024);
+                worker.Start();
+                worker.Join();
+                if (planError != null) throw planError;
                 swGen.Stop();
                 App.Log("GEN", null, $"算法耗时 {swGen.ElapsedMilliseconds} ms（{_cloud.Count} 点）");
             }
@@ -1935,6 +2025,9 @@ namespace SprayTrajViewer
             // 留一份给安全评估用：res.points 马上就要被 spray_traj_free 释放
             _lastTraj = traj;
 
+            // WB-001：查看器作为离线复核入口，对最终点序列调用 spray_jitter_eval_v1。
+            string jitterBlock = EvaluateJitter(traj, p, _jitterCsvPrefix);
+
             // 保存所有分割平面参数，供"显示重建平面"使用
             // 上限取数组槽位数，不能写死 8：薄壁件拆层后面数会超过 8（10 面很常见），
             // 写死会让后几个面既不渲染也不进清单，看上去像"内壁丢了"。
@@ -1963,6 +2056,12 @@ namespace SprayTrajViewer
             RenderPlane();
             FillFaceTable();
 
+            // 站窗入口首点是按"轨迹首点"定的：换了新轨迹，平移量要按新首点重算。
+            // 重算后视图里所有几何一起重画 —— 上面那次 RenderTrajectory 用的还是旧平移，
+            // 而点云从加载起就没重画过，不一起刷就会看到"轨迹在站窗、工件在出云处"。
+            // 放在这里（面片/面表更新完之后）是为了不拿旧面片多画一帧。
+            if (RecomputeStationShift()) RefreshStationDisplay();
+
             var rowReplan = res.actual_row_spacing > 0 &&
                             res.actual_row_spacing < p.scanRowSpacing - 0.01
                 ? $"  盒面重规划行距：{res.actual_row_spacing:F1} mm（设定 {p.scanRowSpacing:F1} mm）\n"
@@ -1981,7 +2080,8 @@ namespace SprayTrajViewer
                 $"  点距：均值 {res.seg_len_mean:F3} / 最大 {res.seg_len_max:F3} mm\n" +
                 $"  输入点：{res.input_points}，去噪剔除：{res.removed_points}\n" +
                 $"  红色=喷涂行，蓝色=空移（面间抬枪绕行，枪关）\n" +
-                $"  蓝色面=外壁，橙色面=内壁";
+                $"  蓝色面=外壁，橙色面=内壁" +
+                jitterBlock;
 
             TxtHint.Text = $"轨迹已生成：{res.count} 个规划点，{res.rows} 行";
 
@@ -2021,7 +2121,196 @@ namespace SprayTrajViewer
             App.Log("GEN/FAIL", null, error);
         }
 
-        void RenderTrajectory(List<SprayTrajPoint> traj)
+        /// <summary>把原因位掩码翻成文字（按位调用原生 spray_jitter_reason_text）。</summary>
+        static string JitterReasonText(int flags)
+        {
+            if (flags == 0) return "none";
+            var parts = new List<string>();
+            for (int b = 0; b <= 10; ++b)
+            {
+                if ((flags & (1 << b)) == 0) continue;
+                try
+                {
+                    IntPtr p = Native.spray_jitter_reason_text(1 << b);
+                    string? s = p == IntPtr.Zero ? null : Marshal.PtrToStringUTF8(p);
+                    parts.Add(string.IsNullOrEmpty(s) ? $"bit{b}" : s!);
+                }
+                catch { parts.Add($"bit{b}"); }
+            }
+            return parts.Count == 0 ? "none" : string.Join(" | ", parts);
+        }
+
+        static string JitterStatusText(int status)
+        {
+            try
+            {
+                IntPtr p = Native.spray_jitter_status_text(status);
+                string? s = p == IntPtr.Zero ? null : Marshal.PtrToStringUTF8(p);
+                return string.IsNullOrEmpty(s) ? status.ToString() : s!;
+            }
+            catch { return status.ToString(); }
+        }
+
+        /// <summary>
+        /// WB-001 查看器离线复核入口：对**最终点序列**调用 spray_jitter_eval_v1，
+        /// 把摘要写进 TxtResult/日志；给了 prefix 时落盘逐拐角/汇总 CSV（与 spray_jitter_report 同表头）。
+        /// 旧 DLL 无该入口时只记一条日志，不影响生成流程。
+        /// </summary>
+        string EvaluateJitter(List<SprayTrajPoint> traj, SprayTrajParams p, string? csvPrefix)
+        {
+            if (ChkEnableJitter?.IsChecked != true) return "";
+            if (traj == null || traj.Count < 2) return "";
+            try
+            {
+                double period = ParseDouble(TxtJitterPeriod?.Text, 60);
+                if (!(period > 0)) period = 60;
+                var ep = new SprayJitterEvalParams();
+                Native.spray_jitter_default_eval_params(ref ep);
+                ep.cmdPeriodMs = period;
+                ep.pointSpacingMm = p.pointSpacing;
+                ep.gain = Math.Clamp(p.cornerStepGain, 0.0, 0.85);
+                ep.falloffMm = Math.Max(0.0, p.cornerFalloff);
+                ep.roundFactor = Math.Max(0.0, p.cornerRoundFactor);
+
+                int sz = Marshal.SizeOf<SprayTrajPoint>();
+                IntPtr buf = Marshal.AllocHGlobal(sz * traj.Count);
+                try
+                {
+                    for (int i = 0; i < traj.Count; ++i)
+                        Marshal.StructureToPtr(traj[i], IntPtr.Add(buf, i * sz), false);
+
+                    var rep = new SprayJitterReport();
+                    int rc = Native.spray_jitter_eval_v1(buf, traj.Count, ref ep, out rep);
+                    if (rc != 0)
+                    {
+                        App.Log("JITTER/FAIL", null, $"spray_jitter_eval_v1 rc={rc}");
+                        return $"\n  抖动评估失败：rc={rc}";
+                    }
+                    try
+                    {
+                        string st = JitterStatusText(rep.modelStatus);
+                        string worstReason = "none";
+                        int cornerCount = rep.cornerCount;
+                        if (rep.corners != IntPtr.Zero && cornerCount > 0)
+                        {
+                            int csz = Marshal.SizeOf<SprayJitterCorner>();
+                            var worst = Marshal.PtrToStructure<SprayJitterCorner>(
+                                IntPtr.Add(rep.corners, Math.Max(0, rep.worstCorner) * csz));
+                            worstReason = JitterReasonText(worst.reasons);
+                        }
+                        string summary =
+                            $"JITTER eval T={rep.cmdPeriodMs:F1}ms d={ep.pointSpacingMm:F2} e={ep.gain:F2} f={ep.falloffMm:F1} " +
+                            $"round={ep.roundFactor:F2} | points={rep.pointCount} corners={cornerCount} overlap={rep.overlapCount} " +
+                            $"unverified={rep.unverifiedCount} worstCorner={rep.worstCorner} worstArc={rep.worstCenterArcMm:F2}mm " +
+                            $"p99={rep.worstP99:F3} rms={rep.worstRms:F3} recT={rep.recommendedPeriodMs:F1}ms " +
+                            $"cost={rep.speedCostRatio:F3} status={st} overallInfeasible={rep.feasibility} " +
+                            $"minSpacing={rep.minSpacingMm:F4} maxEnvDev={rep.maxEnvelopeDeviation:F4} " +
+                            $"flags={rep.flags} worstReasons={worstReason}";
+                        App.Log("JITTER", null, summary);
+
+                        if (!string.IsNullOrWhiteSpace(csvPrefix))
+                        {
+                            string? dir = System.IO.Path.GetDirectoryName(csvPrefix);
+                            if (!string.IsNullOrEmpty(dir)) System.IO.Directory.CreateDirectory(dir);
+                            int csz = Marshal.SizeOf<SprayJitterCorner>();
+                            using (var o = new System.IO.StreamWriter(csvPrefix + "_corners.csv"))
+                            {
+                                o.WriteLine("corner,first_point,last_point,center_point,worst_point,overlap,status,status_text,reasons," +
+                                    "center_arc_mm,total_turn_deg,angle_weight,radius_nominal_mm,radius_effective_mm," +
+                                    "gain_effective,falloff_input_mm,falloff_effective_mm,falloff_rms_mm," +
+                                    "straight_spacing_mm,min_spacing_mm,actual_gain,v_mm_per_s,x1,x2,p99,rms," +
+                                    "required_period_ms,recommended_period_ms,recommended_p99,recommended_rms," +
+                                    "speed_cost_ratio,axis_turn_deg,max_axis_step_deg");
+                                for (int i = 0; i < cornerCount && rep.corners != IntPtr.Zero; ++i)
+                                {
+                                    var c = Marshal.PtrToStructure<SprayJitterCorner>(
+                                        IntPtr.Add(rep.corners, i * csz));
+                                    o.WriteLine(string.Join(",",
+                                        c.index, c.firstPoint, c.lastPoint, c.centerPoint, c.worstPoint,
+                                        c.overlap, c.status, JitterStatusText(c.status), c.reasons,
+                                        c.centerArcMm.ToString("F4"), c.totalTurnDeg.ToString("F4"),
+                                        c.angleWeight.ToString("F4"), c.radiusNominalMm.ToString("F4"),
+                                        c.radiusEffectiveMm.ToString("F4"), c.gainEffective.ToString("F4"),
+                                        c.falloffInputMm.ToString("F4"), c.falloffEffectiveMm.ToString("F4"),
+                                        c.falloffRmsMm.ToString("F4"), c.straightSpacingMm.ToString("F4"),
+                                        c.minSpacingMm.ToString("F4"), c.actualGain.ToString("F4"),
+                                        c.vMmPerS.ToString("F4"), c.x1.ToString("F4"), c.x2.ToString("F4"),
+                                        c.p99.ToString("F4"), c.rms.ToString("F4"),
+                                        c.requiredPeriodMs.ToString("F4"), c.recommendedPeriodMs.ToString("F4"),
+                                        c.recommendedP99.ToString("F4"), c.recommendedRms.ToString("F4"),
+                                        c.speedCostRatio.ToString("F4"), c.axisTurnDeg.ToString("F4"),
+                                        c.maxAxisStepDeg.ToString("F4")));
+                                }
+                            }
+                            using (var o = new System.IO.StreamWriter(csvPrefix + "_summary.csv"))
+                            {
+                                o.WriteLine("key,value");
+                                o.WriteLine($"abi_version,{rep.version}");
+                                o.WriteLine($"point_count,{rep.pointCount}");
+                                o.WriteLine($"corner_count,{rep.cornerCount}");
+                                o.WriteLine($"overlap_count,{rep.overlapCount}");
+                                o.WriteLine($"unverified_count,{rep.unverifiedCount}");
+                                o.WriteLine($"worst_corner,{rep.worstCorner}");
+                                o.WriteLine($"worst_center_point,{rep.worstCenterPoint}");
+                                o.WriteLine($"worst_center_arc_mm,{rep.worstCenterArcMm:F4}");
+                                o.WriteLine($"worst_p99,{rep.worstP99:F4}");
+                                o.WriteLine($"worst_rms,{rep.worstRms:F4}");
+                                o.WriteLine($"worst_x1,{rep.worstX1:F4}");
+                                o.WriteLine($"worst_x2,{rep.worstX2:F4}");
+                                o.WriteLine($"cmd_period_ms,{rep.cmdPeriodMs:F4}");
+                                o.WriteLine($"recommended_period_ms,{rep.recommendedPeriodMs:F4}");
+                                o.WriteLine($"speed_cost_ratio,{rep.speedCostRatio:F6}");
+                                o.WriteLine($"total_time_ms,{rep.totalTimeMs:F4}");
+                                o.WriteLine($"span_time_ms,{rep.spanTimeMs:F4}");
+                                o.WriteLine($"recommended_total_time_ms,{rep.recommendedTotalTimeMs:F4}");
+                                o.WriteLine($"straight_spacing_mm,{rep.straightSpacingMm:F4}");
+                                o.WriteLine($"measured_straight_spacing_mm,{rep.measuredStraightSpacingMm:F4}");
+                                o.WriteLine($"min_spacing_mm,{rep.minSpacingMm:F4}");
+                                o.WriteLine($"total_length_mm,{rep.totalLengthMm:F4}");
+                                o.WriteLine($"max_envelope_deviation,{rep.maxEnvelopeDeviation:F6}");
+                                o.WriteLine($"model_status,{rep.modelStatus}");
+                                o.WriteLine($"model_status_text,{st}");
+                                o.WriteLine($"overall_infeasible,{rep.feasibility}");
+                                o.WriteLine($"feasibility,{rep.feasibility}");
+                                o.WriteLine($"conflict_corner,{rep.conflictCorner}");
+                                o.WriteLine($"conflict_arc_mm,{rep.conflictArcMm:F4}");
+                                o.WriteLine($"period_reference_ms,{rep.recommendedPeriodMs:F4}");
+                                o.WriteLine($"period_reference_note,jitter model p99 period reference only; not final feasibility");
+                                o.WriteLine($"min_spacing_violation,{(rep.minSpacingMm < ep.minCornerSpacingMm - 1e-9 ? 1 : 0)}");
+                                o.WriteLine($"flags,{rep.flags}");
+                            }
+                            App.Log("JITTER", null, $"csv -> {csvPrefix}_corners.csv / _summary.csv");
+                        }
+
+                        return "\n" +
+                               $"  抖动评估（T={rep.cmdPeriodMs:F0}ms）：状态 {st}，整体不可行={rep.feasibility}\n" +
+                               $"    最差拐角 #{rep.worstCorner}（弧长 {rep.worstCenterArcMm:F1}mm）：p99={rep.worstP99:F2}，RMS={rep.worstRms:F2}，推荐周期 {rep.recommendedPeriodMs:F0}ms（代价 {rep.speedCostRatio:F2}×）\n" +
+                               $"    拐角 {cornerCount}（重叠 {rep.overlapCount}，未验证 {rep.unverifiedCount}），最小点距 {rep.minSpacingMm:F3}mm，包络偏差 {rep.maxEnvelopeDeviation:F3}\n" +
+                               $"    最差拐角原因：{worstReason}";
+                    }
+                    finally
+                    {
+                        Native.spray_jitter_free_report(ref rep);
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buf);
+                }
+            }
+            catch (EntryPointNotFoundException)
+            {
+                App.Log("JITTER", null, "当前 SprayTraj.dll 不含 spray_jitter_eval_v1（旧 DLL），跳过抖动评估");
+                return "";
+            }
+            catch (Exception ex)
+            {
+                App.Log("JITTER/ERR", ex, null);
+                return "";
+            }
+        }
+
+        void RenderTrajectory(List<SprayTrajPoint> traj, bool refitView = true)
         {
             if (traj.Count == 0) return;
             // 移除旧轨迹（保留点云与平面）
@@ -2098,7 +2387,7 @@ namespace SprayTrajViewer
 
             // 立即取景到全部内容。保持当前方向：刚生成完轨迹时用户往往已经
             // 转到某个面在盯，硬切 iso 会很突兀；只把镜头拉到"能看全"的距离。
-            FitSceneView(keepDirection: true);
+            if (refitView) FitSceneView(keepDirection: true);
             ApplyTrajVisibility();
 
             App.Log("TRAJ", null,
@@ -2923,6 +3212,13 @@ namespace SprayTrajViewer
         {
             if (_exportDirResolved is not null) return _exportDirResolved;
 
+            // 0) 命令行 --out-dir：本次启动指定导出目录（验收脚本用，不写 UiState）
+            if (!string.IsNullOrWhiteSpace(_exportDirCli) && CanWriteTo(_exportDirCli))
+            {
+                _exportDirResolved = _exportDirCli;
+                return _exportDirResolved;
+            }
+
             // 1) 界面上手动指定的目录最优先（选一次就记住，换点云/重启都沿用）
             string? custom = UiState.Get("exportDir");
             if (!string.IsNullOrWhiteSpace(custom) && CanWriteTo(custom))
@@ -3673,7 +3969,7 @@ namespace SprayTrajViewer
         {
             if (!IsLoaded || _lastTraj.Count == 0) return;
             InvalidateTrajectory("起喷顺序或件道方向已修改");
-            RecomputeStationShift();
+            if (RecomputeStationShift()) RefreshStationDisplay();
         }
 
         void ConveyorDirection_Changed(object sender, RoutedEventArgs e)
@@ -3685,7 +3981,7 @@ namespace SprayTrajViewer
         void StationOption_Changed(object sender, RoutedEventArgs e)
         {
             if (!IsLoaded) return;
-            RecomputeStationShift();
+            if (RecomputeStationShift()) RefreshStationDisplay();
             if (_safetyPts.Length == 0) return;
             // 站窗位置变了 → 旧的安全层输出（含 theta 关节）对应的是旧位置，不能再用
             _safetyPts = Array.Empty<RobotSafetyPoint>();

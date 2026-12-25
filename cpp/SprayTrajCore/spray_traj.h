@@ -147,8 +147,10 @@ typedef struct SprayTrajParams {
     // 只加密、不改几何：新点用线性位置 + 球面姿态插值落在原线段上，拐角形状与喷幅覆盖不变。
     // 加密判据只看几何转角，与开枪/关枪无关；关枪空移段的急拐角同样加密。
     // 两个参数是**开关也是比例**：任一 <=0 → 整段后处理跳过，输出与引入前逐位一致（0=不改）。
-    // 与圆角（cornerRoundFactor）互斥：圆角 > 0 时整段跳过拐角加密（圆角会替换拐角处所有点，
-    // 加密点会被丢弃）；圆角 <= 0 时拐角加密照常生效，用于平顺尖角。
+    // 与圆角（cornerRoundFactor）的关系：圆角 > 0 时拐角加密的独立后处理整段跳过（圆角会替换
+    // 拐角处所有点），但 gain/falloff 不会白给——圆角段改为按同一套 gain/falloff 余弦包络对
+    // "进直线→圆弧→出直线"整段做平滑点距重采样：越近拐角越密、过弯后平滑变疏，点距连续无跳变。
+    // 圆角 <= 0 时拐角加密照常生效，用于平顺尖角（只加密不改几何）。
     //
     // cornerStepGain：拐角加密幅度，取值 (0, 0.85]。拐角处间距 = pointSpacing × (1 - gain × wAngle)。
     //   wAngle 按转角比例：>=90° 满额 1，20° 线性到 0，20° 以下不计。
@@ -165,9 +167,10 @@ typedef struct SprayTrajParams {
     //   放不下的拐角自动跳过（不硬来）。姿态球面插值，逐弦做枪体净空校验。
     double cornerRoundFactor;
     // cornerArcStepFactor：圆角弧采样步长系数（无量纲，随点距等比缩放）。
-    //   圆角弧上相邻点间距 = 该系数 × 全局点距 pointSpacing。<=0 按默认 0.5 处理。
-    //   只影响圆弧上的采样密度，不改圆角半径/几何。典型 0.5（点距 20mm → 弧上 10mm/点）；
-    //   每段圆弧至少 4 个点。原来写死的 1mm 上限（min(0.5×点距, 1.0)）已取消。
+    //   仅在**未启用** gain/falloff 平滑过渡（cornerStepGain<=0 或 cornerFalloff<=0）时生效：
+    //   圆弧按均匀步长 = 该系数 × 全局点距 pointSpacing 采样（<=0 按默认 0.5 处理，至少 1 段）。
+    //   gain/falloff 都 > 0 时，弧上点距由余弦包络（拐角处 pstep×(1-gain)）决定，本系数不参与。
+    //   典型 0.5（点距 20mm → 弧上 10mm/点）。原来写死的 1mm 上限（min(0.5×点距, 1.0)）已取消。
     double cornerArcStepFactor;
 } SprayTrajParams;
 
@@ -357,6 +360,25 @@ SPRAYTRAJ_API int spray_traj_plan_once_with_area(
     const double* xyz, int n, const SprayTrajParams* params,
     const double* basePose16, int aimRefMode, double tiltK, const double* conveyorDirBase,
     double minFaceArea, SprayTrajResult* out);
+
+// 版本化入口（WB-001 第2轮续单A）：沿用 spray_traj_plan_once_with_area 的参数与内存所有权，
+// 增加单次调用的 geometryMode：0 = 原基线几何，1 = 新几何（转角簇相切圆角+包络弧长重采样），
+// 其余值返回参数错误(1)。旧入口固定走 0；不引入进程全局开关或共享可变状态。
+SPRAYTRAJ_API int spray_traj_plan_once_with_area_ex(
+    const double* xyz, int n, const SprayTrajParams* params,
+    const double* basePose16, int aimRefMode, double tiltK, const double* conveyorDirBase,
+    double minFaceArea, int geometryMode, SprayTrajResult* out);
+
+// 单次调用选项位（WB-001 尾部减速专项）：旧入口/旧 _ex 固定 flags=0，保持既有 ABI 与行为。
+// 仅在显式传入 flags 的本次调用生效，不引入进程全局开关或共享可变状态。
+#define SPRAYTRAJ_OPT_TAIL_DECEL 0x1
+// 版本化入口：在 geometryMode 基础上增加单次调用 flags。
+// flags 仅允许 SPRAYTRAJ_OPT_TAIL_DECEL；未识别位返回参数错误(1)。
+// 尾部减速只作用于整条回放轨迹末尾的连续同工艺直段（最后6弦→9弦，默认关闭）。
+SPRAYTRAJ_API int spray_traj_plan_once_with_area_flags_v1(
+    const double* xyz, int n, const SprayTrajParams* params,
+    const double* basePose16, int aimRefMode, double tiltK, const double* conveyorDirBase,
+    double minFaceArea, int geometryMode, int flags, SprayTrajResult* out);
 
 #ifdef __cplusplus
 }
