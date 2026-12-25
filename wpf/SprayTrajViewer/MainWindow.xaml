@@ -100,7 +100,8 @@
 
                                 <DockPanel Margin="0,4">
                                     <TextBlock Text="扫描行距 (mm)" Width="150" VerticalAlignment="Center"/>
-                                    <TextBox x:Name="TxtRowSpacing" Text="150" Padding="4"/>
+                                    <TextBox x:Name="TxtRowSpacing" Text="150" Padding="4"
+                                             ToolTip="平行扫描行的间距，默认 150 mm。喷幅不改变行距。"/>
                                 </DockPanel>
                                 <DockPanel Margin="0,4">
                                     <TextBlock Text="轨迹点距 (mm)" Width="150" VerticalAlignment="Center"/>
@@ -113,7 +114,7 @@
                                     <TextBox x:Name="TxtStandoff" Text="150" Padding="4"/>
                                 </DockPanel>
                                 <DockPanel Margin="0,4"
-                                           ToolTip="枪口朝「倾角基准轴」偏转，倾角 = K × 初始枪轴距基准轴的夹角 ÷ 90°。基准轴取下方安全参数区的「倾角基准轴」下拉（默认基座 −Y）。K=0 关闭，启用需已知基座朝向。">
+                                           ToolTip="枪口朝「倾角基准轴」偏转，倾角 = K × 初始枪轴距基准轴的夹角 ÷ 90°。净空或进退枪受限时会尝试减小 K，结果显示实际值。K=0 关闭，启用需已知基座朝向。">
                                     <TextBlock Text="规划倾角系数 K" Width="150" VerticalAlignment="Center"/>
                                     <TextBox x:Name="TxtPlanningTilt" Text="60" Padding="4"/>
                                 </DockPanel>
@@ -142,6 +143,16 @@
                                     <TextBox x:Name="TxtSpeed" Text="200" Padding="4"/>
                                 </DockPanel>
                                 <DockPanel Margin="0,4">
+                                    <TextBlock Text="链速 (mm/s)" Width="150" VerticalAlignment="Center"/>
+                                    <TextBox x:Name="TxtChainSpeed" Text="160" Padding="4"
+                                             ToolTip="仅用于估算可跟踪时间。修改后请重新生成轨迹，填 0 关闭。"/>
+                                </DockPanel>
+                                <DockPanel Margin="0,4">
+                                    <TextBlock Text="跟踪距离 (mm)" Width="150" VerticalAlignment="Center"/>
+                                    <TextBox x:Name="TxtTrackDistance" Text="2000" Padding="4"
+                                             ToolTip="按有效跟踪距离除以链速估算窗口。请根据现场实测修改后重新生成。"/>
+                                </DockPanel>
+                                <DockPanel Margin="0,4">
                                     <TextBlock Text="折返半径系数" Width="150" VerticalAlignment="Center"/>
                                     <TextBox x:Name="TxtTurnFactor" Text="0" Padding="4"
                                              ToolTip="0 使用直线换行，正值允许圆弧折返。"/>
@@ -168,8 +179,8 @@
                                 </DockPanel>
                                 <DockPanel Margin="0,4">
                                     <TextBlock Text="喷幅宽度 (mm)" Width="150" VerticalAlignment="Center"
-                                               ToolTip="喷枪实际喷幅宽度 W（出粉量/雾化气压/喷距决定），**不是行距推出来的**。&#x0a;行距是为覆盖选出来的：L = W × (1−搭接率)。要改覆盖调行距，不要改这里。&#x0a;0 = 未提供 → 退回旧口径（由行距反推喷幅，行距 120 会推出 171mm，物理上不成立）。"/>
-                                    <TextBox x:Name="TxtFanWidth" Text="60" Padding="4"/>
+                                               ToolTip="默认按 150 mm 估算，实际喷幅请按喷枪实测设置。喷幅独立于扫描行距，修改喷幅不会重新设定行距。"/>
+                                    <TextBox x:Name="TxtFanWidth" Text="150" Padding="4"/>
                                 </DockPanel>
                                 <DockPanel Margin="0,4">
                                     <TextBlock Text="有效喷距 (mm)" Width="150" VerticalAlignment="Center"
@@ -230,9 +241,9 @@
                                 </DockPanel>
                                 <DockPanel Margin="0,4">
                                     <TextBlock Text="喷涂方向" Width="150" VerticalAlignment="Center"
-                                               ToolTip="轨迹行沿工件长边还是短边走"/>
+                                               ToolTip="自动比较总行程、空移、转弯及点云覆盖，可手动指定沿长边或短边喷"/>
                                     <ComboBox x:Name="CmbScanDir" Padding="4" SelectedIndex="0">
-                                        <ComboBoxItem Content="自动（最平滑）"/>
+                                        <ComboBoxItem Content="自动（短行程优先）"/>
                                         <ComboBoxItem Content="沿长边喷（换行少）"/>
                                         <ComboBoxItem Content="沿短边喷（行短密）"/>
                                     </ComboBox>
@@ -327,7 +338,7 @@
 
                                 <DockPanel Margin="0,14,0,0">
                                     <TextBlock Text="空移让开方向" Width="150" VerticalAlignment="Center"
-                                               ToolTip="空移段（枪关）先退到安全面，在安全面上绕行，再进入下一面的枪位。默认沿机器人基座 −X 退让。"/>
+                                               ToolTip="空移段（枪关）先退到安全面，在安全面上绕行，再进入下一面的枪位。默认沿机器人基座 −Y 退让。"/>
                                     <ComboBox x:Name="CmbLiftDir" Padding="4" SelectedIndex="3"
                                               SelectionChanged="CmbLiftDir_Changed">
                                         <ComboBoxItem Content="基座 +X"/>

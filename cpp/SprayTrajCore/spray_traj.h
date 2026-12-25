@@ -18,7 +18,7 @@ extern "C" {
 
 // 工艺参数（全部可调，WPF 侧传入）
 typedef struct SprayTrajParams {
-    double scanRowSpacing;   // 行距 mm
+    double scanRowSpacing;   // 扫描行距 mm，独立于喷幅。
     double pointSpacing;     // 点距 mm
     double standoff;         // 离面距离 mm（轨迹点沿枪轴抬升）
     double speed;            // 行走速度 mm/s
@@ -33,7 +33,7 @@ typedef struct SprayTrajParams {
     double sorZ;             // 统计离群滤波 Z 倍数
     int    normalFlip;       // 法向翻转：0=自动判向，1=强制翻转（法向取反）
     double fillHoleSize;     // 孔洞填补阈值 mm：点云间隙/孔洞跨距 < 此值 → 覆盖重建（行连续跨越、重建面补洞）；>= 此值 → 真实孔/槽保留
-    int    scanDirMode;      // 轨迹方向：0=自动(最平滑)，1=沿长边喷(行平行长边,换行少)，2=沿短边喷(行平行短边,换行多)
+    int    scanDirMode;      // 轨迹方向：0=自动(兼顾覆盖、总行程、空移及转弯)，1=沿长边喷(行平行长边,换行少)，2=沿短边喷(行平行短边,换行多)
     // 枪体安全半径 mm：喷头（枪帽/旋杯）端面到障碍物的最小允许距离，= 喷头外径/2 + 安全余量。
     // 内壁/内底布行时，枪位（面点沿法向抬 standoff 处）到工件点云距离 < 此值即不布行，
     // 避免枪头在角落顶进相邻壁。<=0 时回落到 max(12, 0.2*standoff)。
@@ -47,7 +47,7 @@ typedef struct SprayTrajParams {
     double edgeExtend;
     // 跨行方向外扩 mm：首末行相对点云边界各向外跨多少。
     // 和 edgeExtend 是两个方向：edgeExtend 管"每条行该走多长"（行方向两端），
-    // 这个管"第一行、最后一行摆在哪"（跨行方向）。<0 = 自动（= 0.25×行距）；0 = 首末行压在点云边界上。
+    // 这个管"第一行、最后一行摆在哪"（跨行方向）。<0 = 自动（= 0.25×行距）；0 = 在点云边界内居中排布。
     // 原实现按固定网格从边界内 0.25×行距 起步，末行会被网格截断、最多少掉近一整个行距
     // （实测薄壁盒内壁顶部末行停在 281，真实边沿 300，漏 19mm）。
     double edgeExtendAcross;
@@ -254,6 +254,7 @@ typedef struct SprayTrajPlane {
 typedef struct SprayTrajResult {
     SprayTrajPoint* points;   // 轨迹点数组（调用方用 spray_traj_free 释放）
     int             count;    // 点数
+    float           tilt_reduction; // 净空重规划时 K 的减少量（使用 x64 的对齐空隙）
     // 自检
     double          plane_rms;      // 平面拟合残差 RMS mm
     double          normal_x, normal_y, normal_z; // 重建面法向（定向后，指向外表面）
@@ -334,7 +335,7 @@ SPRAYTRAJ_API const char* spray_traj_result_error(const SprayTrajResult* res);
 //   params     : 喷涂参数
 //   basePose16 : T_base_in_cloud（4×4 行主序），aimRefMode 由此派生；tiltK=0 时可 NULL
 //   aimRefMode : 基准轴模式 0..6（0 自动±X，1/2 ±X，3/4 ±Y，5 +Z，6 基座→工件）
-//   tiltK      : 规划倾角系数 [0,90)，0 = 不倾斜
+//   tiltK      : 目标规划倾角系数 [0,90)，0 = 不倾斜。净空或进退枪受限时可降低，实际值为 tiltK - tilt_reduction。
 //   out        : 结果缓冲（调用方分配，尺寸见 spray_traj_abi_sizes）
 // 返回 0 = 成功；1 = 算法失败（out->error）；-1 = 参数空。
 // ============================================================================

@@ -179,6 +179,7 @@ int main(int argc, char** argv){
             usePlanOnce = true;
         }
         if(!strcmp(argv[i],"-row"))   p.scanRowSpacing = atof(argv[i+1]);
+        if(!strcmp(argv[i],"-turnfactor")) p.turnRadiusFactor = atof(argv[i+1]);
         if(!strcmp(argv[i],"-pt"))    p.pointSpacing   = atof(argv[i+1]);
         if(!strcmp(argv[i],"-so"))    p.standoff       = atof(argv[i+1]);
         // -plantilt <K> -aim x,y,z：平面规划倾角系数和点云系目标枪轴（枪口指向工件）。

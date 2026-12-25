@@ -378,6 +378,8 @@ namespace SprayTrajViewer
             if (o.TryGetValue("st", out v)) TxtShellThick.Text = v;
             if (o.TryGetValue("xface", out v)) TxtCrossFaceGunOn.Text = v;
             if (o.TryGetValue("speed", out v)) TxtSpeed.Text = v;
+            if (o.TryGetValue("chain-speed", out v)) TxtChainSpeed.Text = v;
+            if (o.TryGetValue("track-distance", out v)) TxtTrackDistance.Text = v;
             if (o.TryGetValue("turn", out v)) TxtTurnFactor.Text = v;
             if (o.TryGetValue("corner", out v)) TxtCornerWindow.Text = v;
             // WB-001 显式启用：圆角 + 余弦包络平滑重采样；旧配置（全 0）保持旧行为。
@@ -561,7 +563,7 @@ namespace SprayTrajViewer
             App.Log("CLI", null, $"ply={TxtPath.Text}");
             App.Log("CLI", null,
                 $"flat={TxtFlatness.Text} minw={TxtMinFaceWidth.Text} curv={TxtCurvature.Text} fill={TxtFillHole.Text} " +
-                $"row={TxtRowSpacing.Text} pt={TxtPointSpacing.Text} standoff={TxtStandoff.Text} " +
+                $"row={TxtRowSpacing.Text} fan={TxtFanWidth.Text} pt={TxtPointSpacing.Text} standoff={TxtStandoff.Text} " +
                 $"gc={TxtGunClear.Text} ee={TxtEdgeExtend.Text} ea={TxtEdgeExtendAcross.Text} st={TxtShellThick.Text} " +
                 $"dir={CmbScanDir.SelectedIndex} flip={CmbNormalFlip.SelectedIndex}");
             App.Log("CLI", null,
@@ -1347,6 +1349,44 @@ namespace SprayTrajViewer
         // ══════════════════════════════════════════════════════════════════
 
         /// <summary>站窗沿 û 的单位方向（基座系）。返回 false 表示配置无效。</summary>
+        // 生成阶段尚无关节解。沿用运动规划器的枪口限速和加减速，ikOk 保持为 0。
+        double EstimateTcpSeconds(List<SprayTrajPoint> trajectory)
+        {
+            var limits = ReadMotionLimits();
+            var points = trajectory.Select(p => new RobotSafetyPoint
+            {
+                x = p.x, y = p.y, z = p.z, i = p.i, j = p.j, k = p.k,
+                speed = p.speed, spray = p.spray, kind = p.kind, theta = new double[6]
+            }).ToArray();
+            var timed = new RobotMotionPoint[points.Length];
+            try
+            {
+                if (points.Length > 1 && Native.robot_safety_plan_motion(points, points.Length,
+                    in limits, timed) == 1)
+                    return timed[^1].Time;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                App.Log("GEN", null, "算法库缺少运动时间规划入口");
+            }
+            return double.NaN;
+        }
+
+        string TrackingEstimate(double seconds)
+        {
+            double chain = ParseDouble(TxtChainSpeed.Text, double.NaN);
+            double distance = ParseDouble(TxtTrackDistance.Text, double.NaN);
+            if (!double.IsFinite(seconds) || seconds < 0) return "用时未知";
+            string time = $"{seconds:F2} s";
+            if (chain == 0) return time;
+            double window = distance / chain;
+            if (!(chain > 0 && distance > 0 && window > 0 && double.IsFinite(window)))
+                return time + " · 请检查链速和跟踪距离";
+            double margin = window - seconds;
+            return $"{time} / 跟踪窗口 {window:F2} s · " +
+                (margin >= 0 ? $"余 {margin:F2} s" : $"⚠ 超时 {-margin:F2} s");
+        }
+
         bool TryStationDir(out double ux, out double uy, out double uz)
         {
             ux = ParseDouble(TxtStationDirX.Text, double.NaN);
@@ -1874,7 +1914,7 @@ namespace SprayTrajViewer
             _exportPointSpacingMm = ReadPointSpacing();
             SprayTrajParams p = new()
             {
-                scanRowSpacing = ParseDouble(TxtRowSpacing.Text, 12),
+                scanRowSpacing = ParseDouble(TxtRowSpacing.Text, 150),
                 pointSpacing   = Math.Min(_exportPointSpacingMm, PlanningPointSpacingMm),
                 standoff       = ParseDouble(TxtStandoff.Text, 100),
                 speed          = ParseDouble(TxtSpeed.Text, 200),
@@ -1899,7 +1939,7 @@ namespace SprayTrajViewer
                 crossFaceMaxTurnDeg = ParseDouble(TxtCrossFaceTurn.Text, 60),
                 // 喷幅：独立工艺量，由出粉量/雾化/喷距定，**不由行距反推**。
                 // 0 = 未提供 → 退回旧的"由行距反推"口径。
-                fanWidth       = ParseDouble(TxtFanWidth.Text, 0),
+                fanWidth       = ParseDouble(TxtFanWidth.Text, 150),
                 // 有效喷距上限：喷距超过它就喷不到（雾滴干涸/锥面扩散）。
                 // 0 = 不判轴向（旧口径，只按横向喷幅判覆盖）。
                 maxSprayDist   = ParseDouble(TxtMaxSprayDist.Text, 0),
@@ -1921,7 +1961,7 @@ namespace SprayTrajViewer
             //   · 沿内部 +Z：背板在工件前面横划 400~900mm（Z 向跨度就那么大）；
             //   · 沿重力 +Y（第二十六轮口径）：空移从工件顶上翻过去，单段空移 1.8 米、
             //     净位移 ΔY=336 / ΔZ=523，而工件只有 866×539×862。
-            // 现场默认从工件沿基座 −X 退让。选项可显式覆盖该方向。
+            // 现场默认沿基座 −Y 退让。选项可显式覆盖该方向。
             var liftDir = BuildLiftVector();
             if (liftDir != null)
             {
@@ -1957,28 +1997,39 @@ namespace SprayTrajViewer
             App.Log("GEN", null, $"平面规划倾角 {planningTiltInfo}");
             try
             {
-                // 两个入口共用同一规划流程；件道方向在原生侧按基座旋转转到点云系。
+                Native.spray_traj_abi_sizes(out int paramSize, out int planeSize, out int resultSize);
+                if (paramSize != Marshal.SizeOf<SprayTrajParams>() ||
+                    planeSize != Marshal.SizeOf<SprayTrajPlane>() ||
+                    resultSize != Marshal.SizeOf<SprayTrajResult>())
+                {
+                    ReportGenerationFailure("查看器与 SprayTraj.dll 的数据结构大小不一致，请同步更新核心库。");
+                    return;
+                }
                 int aimMode = Math.Clamp(CmbTiltRef.SelectedIndex, 0, 6);
-                // 这两个入口按值返回 SprayTrajResult（Result≈298KB：16 个面槽各 18KB）。
-                // P/Invoke 把它铺在调用线程栈上，CLI/Dispatcher 路径的栈余量不够时直接
-                // Stack overflow（2026-12-21 回归实测）。放到 16MB 栈的专用线程里跑，
-                // 算法本身不动；Join 同步等待，后续代码拿到的仍是同一份 res。
+                // 预留与原生规划器相同的 16 MB 工作栈，直接写入调用方的结果缓冲区。
+                const double defaultMinFaceArea = 400.0;
+                int status = -1;
+                int pointCount = _cloud.Count;
                 Exception? planError = null;
                 var worker = new Thread(() =>
                 {
                     try
                     {
-                        res = conveyorDir == null
-                            ? Native.spray_traj_plan_once_ret(
-                                xyz, _cloud.Count, ref p, basePose ?? s_identityPose, aimMode, planningTiltK)
-                            : Native.spray_traj_plan_once_conveyor_ret(
-                                xyz, _cloud.Count, ref p, basePose!, aimMode, planningTiltK, conveyorDir);
+                        status = Native.spray_traj_plan_once_with_area(
+                            xyz, pointCount, ref p, basePose ?? s_identityPose, aimMode, planningTiltK,
+                            conveyorDir, defaultMinFaceArea, out res);
                     }
                     catch (Exception ex) { planError = ex; }
                 }, 16 * 1024 * 1024);
                 worker.Start();
                 worker.Join();
                 if (planError != null) throw planError;
+                if (status != 0 && res.error == IntPtr.Zero)
+                {
+                    Native.spray_traj_free(ref res);
+                    ReportGenerationFailure($"规划失败，返回码 {status}");
+                    return;
+                }
                 swGen.Stop();
                 App.Log("GEN", null, $"算法耗时 {swGen.ElapsedMilliseconds} ms（{_cloud.Count} 点）");
             }
@@ -2002,6 +2053,12 @@ namespace SprayTrajViewer
             }
 
             // 读取轨迹点
+            if (res.tilt_reduction > 0)
+            {
+                double actualK = Math.Max(0, planningTiltK - res.tilt_reduction);
+                planningTiltInfo = $"{tiltRefDetail}，K={actualK:G5}（净空重规划，设定 {planningTiltK:G}）";
+                App.Log("GEN", null, planningTiltInfo);
+            }
             GridFaces.SelectedIndex = -1;
             _facePreviewStandoff = p.standoff;
             _facePreviewAim = aim == null ? null : new Vector3D(aim[0], aim[1], aim[2]);
@@ -2062,15 +2119,50 @@ namespace SprayTrajViewer
             // 放在这里（面片/面表更新完之后）是为了不拿旧面片多画一帧。
             if (RecomputeStationShift()) RefreshStationDisplay();
 
-            var rowReplan = res.actual_row_spacing > 0 &&
-                            res.actual_row_spacing < p.scanRowSpacing - 0.01
-                ? $"  盒面重规划行距：{res.actual_row_spacing:F1} mm（设定 {p.scanRowSpacing:F1} mm）\n"
-                : "";
+            double pitch = res.actual_row_spacing > 0 ? res.actual_row_spacing : p.scanRowSpacing;
+            string rowInfo = $"  规划行距：{pitch:G} mm" +
+                (p.fanWidth > 1 ? $"  喷幅：{p.fanWidth:G} mm\n" : "\n");
+            if (p.fanWidth > 1 && pitch > p.fanWidth)
+                rowInfo += $"  行距大于喷幅（{p.fanWidth:G} mm），平行扫描带之间可能留空\n";
+            App.Log("GEN", null, rowInfo.Trim());
+            string coverageHint = "";
+            string coverageDetail = "";
+            if (p.fanWidth > 1 && double.IsFinite(p.fanWidth))
+            {
+                double radius = p.fanWidth / 2;
+                var (coverage, offCloud) = EstimateCloudCoverage(traj, p.standoff, radius);
+                coverageHint = $" · 点云几何覆盖 {coverage:P1}";
+                coverageDetail = $"  距扫描落点 ≤ {radius:G} mm 的原始点占比 {coverage:P1}（含挂具）\n";
+                coverageDetail += $"  距点云超过 {radius:G} mm 的开枪落点占比 {offCloud:P1}\n";
+                if (offCloud > 0.10)
+                {
+                    coverageDetail += "  请复核空喷、遮挡和点云缺失区域\n";
+                    coverageHint += " · 请复核落点偏离";
+                }
+                App.Log("GEN", null, coverageDetail.Trim());
+            }
+            double travel = 0, airTravel = 0;
+            for (int i = 1; i < traj.Count; ++i)
+            {
+                var a = traj[i - 1];
+                var b = traj[i];
+                double length = new Vector3D(b.x - a.x, b.y - a.y, b.z - a.z).Length;
+                travel += length;
+                if (a.spray == 0 || b.spray == 0) airTravel += length;
+            }
+            string estimate = TrackingEstimate(p.speed > 0 ? travel / p.speed : double.NaN);
+            string tcpEstimate = TrackingEstimate(EstimateTcpSeconds(traj));
+            string travelInfo = $"  总行程 {travel:F0} mm（含关枪空移 {airTravel:F0} mm）\n" +
+                $"  含转弯限速 {tcpEstimate}\n  匀速估算 {estimate}\n" +
+                "  生成阶段未计关节限制、轨迹外进退枪和换件时间\n";
+            App.Log("GEN", null, travelInfo.Trim());
             TxtResult.Text =
                 $"✓ 生成成功\n" +
+                travelInfo +
                 $"  分割面数：{Math.Max(res.plane_count, 1)}\n" +
                 $"  行数：{res.rows}\n" +
-                rowReplan +
+                rowInfo +
+                coverageDetail +
                 $"  平面规划倾角：{planningTiltInfo}\n" +
                 (conveyorDir == null ? "" : "  起喷顺序：下游优先\n") +
                 $"  轨迹点：{res.count}\n" +
@@ -2083,7 +2175,7 @@ namespace SprayTrajViewer
                 $"  蓝色面=外壁，橙色面=内壁" +
                 jitterBlock;
 
-            TxtHint.Text = $"轨迹已生成：{res.count} 个规划点，{res.rows} 行";
+            TxtHint.Text = $"轨迹已生成：{res.count} 个规划点，{res.rows} 行 · 含转弯限速 {tcpEstimate}{coverageHint}";
 
             // 生成完自动收起原始点云：几十万点的洋红点云是不透明的，会整片压在
             // 轨迹和重建面上面，看上去像"轨迹只喷了一半"。点云随时可以再勾回来对比。
@@ -2110,6 +2202,47 @@ namespace SprayTrajViewer
             // 少了这一步，用户看到的漂亮轨迹可能是不可达或撞工件的。
             if (ChkAutoSafety.IsChecked == true && !_suppressAutoSafety)
                 _ = RunSafetyCheckAsync(true);
+        }
+
+        // 对原始点云计数。换面短接和空移不提供覆盖，点密度不均时此比例也会受影响。
+        (double coverage, double offCloud) EstimateCloudCoverage(
+            List<SprayTrajPoint> trajectory, double standoff, double radius)
+        {
+            int Cell(double coordinate) => (int)Math.Floor(coordinate / radius);
+            var cells = new Dictionary<(int, int, int), List<Point3D>>();
+            void Add(Point3D point)
+            {
+                var key = (Cell(point.X), Cell(point.Y), Cell(point.Z));
+                if (!cells.TryGetValue(key, out var bucket))
+                    cells[key] = bucket = new List<Point3D>();
+                bucket.Add(point);
+            }
+
+            bool HasNeighbor(Point3D point)
+            {
+                int x = Cell(point.X), y = Cell(point.Y), z = Cell(point.Z);
+                for (int i = -1; i <= 1; ++i)
+                for (int j = -1; j <= 1; ++j)
+                for (int k = -1; k <= 1; ++k)
+                {
+                    if (!cells.TryGetValue((x+i, y+j, z+k), out var bucket)) continue;
+                    foreach (var other in bucket)
+                        if ((point - other).LengthSquared <= radius * radius) return true;
+                }
+                return false;
+            }
+
+            // 只比较开枪扫描段。两个方向分别统计漏扫与可能落在工件外的点。
+            var hits = trajectory.Where(p => p.spray != 0 && p.kind == 0)
+                .Select(p => new Point3D(p.x + p.i * standoff, p.y + p.j * standoff, p.z + p.k * standoff))
+                .ToList();
+            if (hits.Count == 0 || _cloud.Count == 0) return (0, 1);
+            foreach (var hit in hits) Add(hit);
+            int covered = _cloud.Count(q => HasNeighbor(new Point3D(q.x, q.y, q.z)));
+            cells.Clear();
+            foreach (var q in _cloud) Add(new Point3D(q.x, q.y, q.z));
+            int unsupported = hits.Count(p => !HasNeighbor(p));
+            return ((double)covered / _cloud.Count, (double)unsupported / hits.Count);
         }
 
         void ReportGenerationFailure(string error)
@@ -4564,6 +4697,9 @@ namespace SprayTrajViewer
                     got[i - 1].spray != 0 && i + 1 < got.Length && got[i + 1].spray != 0);
                 int uncheckedSpans = timed.Count(q => (q.Flags & RobotMotionPoint.JointUnchecked) != 0);
                 int branchJumps = timed.Count(q => (q.Flags & RobotMotionPoint.JointBranchJump) != 0);
+                string timedEstimate = TrackingEstimate(timed[^1].Time);
+                sb.AppendLine($"规划节拍 {timedEstimate}");
+                App.Log("MOTION", null, timedEstimate);
                 sb.AppendLine($"规划运动时间 {timed[^1].Time:F2} s · 直线/转弯限速 {motionLimits.StraightSpeed:F0}/{motionLimits.TurnSpeed:F0} mm/s");
                 sb.AppendLine($"尖角零速衔接 {sharpStops} 处（喷涂中 {sprayStops} 处） · 关节未计时校核 {uncheckedSpans} 段 · 跳支 {branchJumps} 段");
                 App.Log("MOTION", null, $"duration={timed[^1].Time:F6} points={timed.Length} stops={sharpStops} sprayStops={sprayStops} jointUnchecked={uncheckedSpans} branchJumps={branchJumps}");

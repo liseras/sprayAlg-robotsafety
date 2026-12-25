@@ -20,7 +20,7 @@ namespace SprayTrajViewer
         public int    scanDirMode;      // 轨迹方向：0=自动，1=沿长边喷，2=沿短边喷
         public double gunClear;         // 枪体安全半径 mm（喷头外径/2 + 安全余量）
         public double edgeExtend;       // 行端点外扩 mm（<0=自动 1×行距，0=不外扩）
-        public double edgeExtendAcross; // 跨行方向外扩 mm（<0=自动 0.25×行距，0=首末行压边界）
+        public double edgeExtendAcross; // 跨行方向外扩 mm（<0=自动 0.25×行距，0=不外扩）
         public double shellThick;       // 薄板双面壁厚 mm（0=关闭；>0 时给单层壳补出另一面）
         // ---- 空移抬枪方向（点云系里的"重力反向"，不必归一化）----
         //
@@ -57,10 +57,6 @@ namespace SprayTrajViewer
         public double cornerStepGain;
         public double cornerFalloff;
         // 圆角半径系数 / 圆角弧步长系数：与 C++ SprayTrajParams 末尾两个字段对齐。
-        // 2026-12-21 回归发现：C++ 头文件（含 daac09c 的圆角改动）已经是 224 字节，
-        // 这里一直停在 208 —— 用 ref 把 208 字节喂给按 224 字节读的 C++ 侧，
-        // 末尾读越界，面板件 CLI 生成直接 Stack overflow。C++ 默认 0.0/0.5，
-        // 不显式赋值即可保持"圆角关闭"的旧行为。
         public double cornerRoundFactor;
         public double cornerArcStepFactor;
     }
@@ -115,6 +111,7 @@ namespace SprayTrajViewer
     {
         public IntPtr points;   // SprayTrajPoint*
         public int count;
+        public float tilt_reduction;
         public double plane_rms;
         public double normal_x, normal_y, normal_z;
         public double plane_cx, plane_cy, plane_cz;
@@ -434,14 +431,13 @@ namespace SprayTrajViewer
         /// 查看器与 SprayVisionSimple 共用此函数，保证同一输入逐点一致。
         /// </summary>
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-        public static extern SprayTrajResult spray_traj_plan_once_ret(
+        public static extern int spray_traj_plan_once_with_area(
             [In] double[] xyz, int n, ref SprayTrajParams p,
-            [In] double[] basePose16, int aimRefMode, double tiltK);
+            [In] double[] basePose16, int aimRefMode, double tiltK, [In] double[]? conveyorDirBase,
+            double minFaceArea, out SprayTrajResult result);
 
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
-        public static extern SprayTrajResult spray_traj_plan_once_conveyor_ret(
-            [In] double[] xyz, int n, ref SprayTrajParams p,
-            [In] double[] basePose16, int aimRefMode, double tiltK, [In] double[] conveyorDirBase);
+        public static extern void spray_traj_abi_sizes(out int parameters, out int plane, out int result);
 
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         public static extern void spray_traj_free(ref SprayTrajResult res);
@@ -500,6 +496,10 @@ namespace SprayTrajViewer
             [In] SprayTrajPoint[] pts, int n, [In] double[] cloudXyz, int cloudCount,
             [In] double[]? basePose16, ref RobotSafetyParams p, [In] double[]? upCloud,
             RobotSafetyModel model, double rollDeg, double cornerWindowMm, double outputSpacingMm);
+
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int robot_safety_plan_motion([In] RobotSafetyPoint[] points, int count,
+            in RobotMotionLimits limits, [Out] RobotMotionPoint[] timed);
 
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         public static extern int robot_safety_plan_motion(IntPtr points, int count,
